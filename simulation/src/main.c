@@ -103,6 +103,7 @@ static void run_track(const char *csv_path, float seconds)
     float cam_err = 0.0f;
     float g_last_lateral = 0.0f;
     int valid = 1, lost = 0;
+    int vision_updated = 0;
 
     float max_lat = 0.0f, sum_lat2 = 0.0f;
     int n_lat = 0;
@@ -120,6 +121,7 @@ static void run_track(const char *csv_path, float seconds)
             lane = sim_lane_status(&track, idx);
             valid = 1;
             lost = 0;
+            vision_updated = 1;
 
             float al = fabsf(vis.lateral);
             if (al > max_lat) max_lat = al;
@@ -139,7 +141,9 @@ static void run_track(const char *csv_path, float seconds)
         in.lane_status = lane;
         in.valid = valid;
         in.lost = lost;
+        in.updated = vision_updated;   /* 只有视觉出帧那一拍才算新数据 */
         control_output_t out = control_update(&cst, &cp, &in, dt);
+        vision_updated = 0;
 
         /* ---- 车模 ---- */
         car_step(&car, out.wheel_l, out.wheel_r, dt);
@@ -214,6 +218,7 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
         in.lane_status = lane;
         in.valid = !m7_0_data.lost_lane_flag;
         in.lost = m7_0_data.lost_lane_flag != 0;
+        in.updated = 1;               /* 一帧一算 */
         control_output_t out = control_update(&cst, &cp, &in, 0.02f);
 
         printf("%5d %8.2f %6.2f %6.2f %7d %4d %-14s %6.3f %6.3f %8.3f\n",

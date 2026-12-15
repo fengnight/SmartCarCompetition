@@ -17,3 +17,13 @@ desktop.ini
 .DS_Store
 .vscode/
 .idea/
+
+# ---- 跑车产生的记录（体积大、每次都变，不入库）----
+records/
+bt_img/
+bt_monitor.log
+tools/tmp*/
+tools/__pycache__/
+
+# 自发测试产物
+tools/_bt_selftest.png
