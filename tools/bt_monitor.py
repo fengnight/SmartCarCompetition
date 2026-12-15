@@ -1372,6 +1372,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         tgt = ""
         if v:
             tgt = "  跟踪点 " + " ".join("(%d,%d)" % p for p in v["tgt"] if p[0] >= 0)
+        corner = t.get("rsv", 0)
+        if corner & 3:
+            tgt += "  %s %s" % ("L" if corner & 4 else "R", ("", "approach", "corner", "clear")[corner & 3])
         if 'ring_state' in t:
             phase = ('待机','确认','入环','环内','出环','冷却')[t['ring_state'] % 6]
             tgt += f"\n环岛 {phase}  方向 {t['ring_side']:+d}  {t['ring_ms']}ms  超时 {t['ring_fault']}"

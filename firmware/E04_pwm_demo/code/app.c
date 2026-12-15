@@ -10,6 +10,10 @@
 #include "key.h"
 #include "param_store.h"
 
+#include "corner.h"
+static corner_state_t corner;
+static volatile uint8 corner_report;
+uint8 app_corner_report(void) { return corner_report; }
 static ring_state_t ring;
 static volatile ring_frame_t published;
 static volatile control_input_t sample;
@@ -161,6 +165,7 @@ void app_tick(void)
         control_init(&s_ctrl);
         s_out = (control_output_t){0};
         lost_ms = 0;
+        corner = (corner_state_t){0};
         ring_tick(&ring, s_ms, 0, 0, &frame);
         reset_control = 0;
     }
@@ -172,6 +177,8 @@ void app_tick(void)
             s_out = (control_output_t){0};
         }
     }
+    corner_report = 0;
+    if (!s_cam_ok) corner = (corner_state_t){0};
     if (!in.valid) frame.tracked = 0;
     if (!frame.tracked) in.valid = 0;
     ring_tick(&ring, s_ms, run && auto_mode, in.updated, &frame);
@@ -219,6 +226,8 @@ void app_tick(void)
         return;
     }
     ring_apply(&in, &ring, &frame);
+    corner_tick(&corner, s_ms, auto_mode && ring.phase == R_IDLE, &frame, &in);
+    corner_report = (uint8)(corner.phase | (corner.side < 0 ? 4 : 0));
     s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);
 
     /* 6. 左右轮速度 0~1 → PWM 0~10000，交给电机驱动 */

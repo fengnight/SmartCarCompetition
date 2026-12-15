@@ -7,6 +7,7 @@ ring_state_t app_ring_snapshot(void);
  * app.h —— 应用层接口
  * ============================================================ */
 
+uint8 app_corner_report(void);
 void app_init(void);
 void app_camera_task(void);     /* 主循环：有图像就处理一帧 */
 void app_tick(void);            /* 5ms 中断：控制 + 电机输出 */

@@ -8,6 +8,8 @@ typedef struct {
 } ring_params_t;
 typedef struct {
     int evidence, tracked, left, right, straight;
+    int corner_row;
+    float corner;
 } ring_frame_t;
 typedef struct {
     ring_phase_t phase;

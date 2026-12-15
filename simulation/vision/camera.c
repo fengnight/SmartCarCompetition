@@ -1,4 +1,5 @@
 #include "camera.h"
+#include "../../firmware/E04_pwm_demo/code/corner.h"
 #include "../../firmware/E04_pwm_demo/code/ring_ctrl.h"
 
 /* 视觉算法是纯计算，优化等级对帧率影响很大。
@@ -1493,6 +1494,10 @@ void image_process()
     //丢线处理
     (void)check_lost_lane(tracked_point);
     ring_frame.tracked = tracked_point;
+    ring_frame.corner_row = center_end_row;
+    if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)
+        ring_frame.corner = corner_detect(center_x, turn_y, start_y, center_end_row,
+            l_center_len, r_center_len, turn_left_end_col, turn_right_end_col);
     ring_frame.straight = tracked_point == 2 && center_end_row < 45 &&
         m7_0_data.lane_status == LANE_LONG_STRAIGHT && fabsf(m7_0_data.cam_err) <= 10;
     m7_0_data.cam_err_updated = 1;

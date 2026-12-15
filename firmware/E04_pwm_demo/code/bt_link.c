@@ -210,7 +210,7 @@ static uint16 bt_build_telem(uint8 *b)
     o = put_u8(b, o, (uint8)app_get_cam_ok());  /* 52 cam_ok      */
     o = put_u8(b, o, (uint8)m7_0_data.circle_status); /* 53 circle */
     o = put_u8(b, o, (uint8)((age > 2550u) ? 255u : (age / 10u))); /* 54 age/10ms */
-    o = put_u8(b, o, 0); /* keep original 56-byte prefix */
+    o = put_u8(b, o, app_corner_report()); /* byte 55: phase + left bit */
     ring_state_t rs = app_ring_snapshot();
     o = put_u8(b, o, (uint8)rs.phase);
     o = put_u8(b, o, (uint8)rs.side);

@@ -1,4 +1,5 @@
 #include "ring_ctrl.h"
+#include "corner.h"
 #include "zf_common_headfile.h"
 #include "config.h"
 #include "app.h"
@@ -56,6 +57,10 @@ static const param_desc_t s_desc[] = {
     { "roff", &ring_params.offset_px, 1, 6.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
     { "rsteer", &ring_params.steer, 0, 0.75f, 0.3f, 0.85f, 0.01f, 0.05f, 2 },
     { "rspeed", &ring_params.speed, 0, 0.32f, 0.25f, 0.45f, 0.01f, 0.05f, 2 },
+    { "corn_en", &corner_params.enabled, 1, 1, 0, 1, 1, 1, 0 },
+    { "corn_ms", &corner_params.limit_ms, 1, 420, 100, 650, 10, 50, 0 },
+    { "corn_v", &corner_params.speed, 0, 0.30f, 0.15f, 0.45f, 0.01f, 0.05f, 2 },
+    { "corn_k", &corner_params.steer, 0, 0.68f, 0.2f, 0.85f, 0.01f, 0.05f, 2 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -68,7 +73,7 @@ static const param_desc_t s_desc[] = {
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      3u
+#define PS_VERSION      4u
 #define PS_MAX          40
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
@@ -243,7 +248,7 @@ int param_store_load(void)
             uint16 crc, tail;
         } old_record_t;
         const old_record_t *old = (const old_record_t *)PS_PAGE_ADDR;
-        if (old->count != PS_N - 10 || old->count > 24) return -3;
+        if (old->count != PS_N - 14 || old->count > 24) return -3;
         if (old->tail != 0xA55Au) return -4;
         if (old->crc != ps_crc16((const uint8 *)old, offsetof(old_record_t, crc))) return -5;
         for (i = 0; i < old->count; ++i) ps_put(i, old->val[i]);
@@ -252,14 +257,15 @@ int param_store_load(void)
         s_loaded = 1;
         return 0;
     }
-    if (p->version != PS_VERSION) return -2; /* 老版本记录，丢掉 */
-    if (p->count != (uint16)PS_N || p->count > PS_MAX) return -3;
+    if (p->version != PS_VERSION && p->version != 3u) return -2; /* 老版本记录，丢掉 */
+    if (p->count != (uint16)(p->version == 3u ? PS_N - 4 : PS_N) || p->count > PS_MAX) return -3;
     if (p->tail != 0xA55Au)     return -4;
 
     crc = ps_crc16((const uint8 *)p, (uint32)offsetof(ps_record_t, crc));
     if (crc != p->crc)          return -5;   /* 坏了 */
 
-    for (i = 0; i < PS_N; i++) ps_put(i, p->val[i]);
+    for (i = 0; i < p->count; i++) ps_put(i, p->val[i]);
+    for (; i < PS_N; i++) ps_put(i, s_def[i]);
 
     s_dirty  = 0;
     s_loaded = 1;

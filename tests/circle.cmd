@@ -12,6 +12,10 @@ cl /nologo /utf-8 /I%FW% tests\circle.c %FW%\ring_ctrl.c %FW%\control.c %FW%\com
 if errorlevel 1 exit /b 1
 "%OUT%\circle.exe"
 if errorlevel 1 exit /b 1
+cl /nologo /utf-8 /I%FW% tests\test_corner.c %FW%\corner.c %FW%\control.c %FW%\ring_ctrl.c /Fo:%OUT%\ /Fe:%OUT%\corner.exe
+if errorlevel 1 exit /b 1
+"%OUT%\corner.exe"
+if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /O2 /I simulation\vision simulation\src\*.c simulation\vision\*.c /Fo:%OUT%\ /Fe:%OUT%\sim.exe
 if errorlevel 1 exit /b 1
 "%OUT%\sim.exe" --mode vision --lut --frames-dir simulation/data/frames --csv "%OUT%\vision.csv" > "%OUT%\vision.log"
