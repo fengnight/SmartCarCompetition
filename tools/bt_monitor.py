@@ -354,10 +354,10 @@ def _log(msg):
         pass
 
 
-def open_port(port, baud):
+def open_port(port, baud, timeout=0.05):
     try:
         import serial  # type: ignore
-        return serial.Serial(port, baud, timeout=0.05, write_timeout=0.5)
+        return serial.Serial(port, baud, timeout=timeout, write_timeout=0.25)
     except ImportError:
         pass
     if os.name != "nt":
@@ -544,7 +544,11 @@ class State:
         if len(body) < 11:
             return
         w, h, bits, enc, src, cnt, fid = struct.unpack("<BBBBBHI", body[:11])
-        self.gw, self.gh, self.src = w, h, src
+        if bits != 4 or enc != 1 or not (1 <= w <= 188 and 1 <= h <= 120 and 1 <= cnt <= 256):
+            self.expect = 0
+            self.chunks.clear()
+            return
+        self.pending_geometry = w, h, src
         self.expect = cnt
         self.fid = fid
         self.chunks = {}
@@ -553,13 +557,18 @@ class State:
         if len(body) < 2 or self.expect <= 0:
             return
         idx = struct.unpack("<H", body[:2])[0]
+        if idx >= self.expect:
+            return
         self.chunks[idx] = body[2:]
         if len(self.chunks) >= self.expect:
             buf = bytearray()
             for i in range(self.expect):
                 buf += self.chunks.get(i, b"")
-            self.gray = nib_to_gray(decode_rle(bytes(buf), self.gw * self.gh))
-            self.images += 1
+            w, h, src = self.pending_geometry
+            if sum((b & 15) + 1 for b in buf) == w*h:
+                self.gray = nib_to_gray(decode_rle(bytes(buf), w*h))
+                self.gw, self.gh, self.src = w, h, src
+                self.images += 1
             self.expect = 0
             self.chunks = {}
 
@@ -753,14 +762,22 @@ class Recorder:
     """行车记录仪：一次运行一个文件夹，存 画面帧 + 数值 + 事件 + 回放网页"""
 
     def __init__(self, root_dir="records"):
-        self.dir = os.path.join(root_dir, time.strftime("%Y%m%d_%H%M%S"))
+        self.dir = os.path.abspath(os.path.join(root_dir, time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (time.time_ns() // 1000000 % 1000)))
         self.fdir = os.path.join(self.dir, "frames")
         os.makedirs(self.fdir, exist_ok=True)
         self.rows = []
         self.events = []
         self.n = 0
         self.t0 = time.time()
+        self.telem_path = os.path.join(self.dir, "telemetry.csv")
+        with open(self.telem_path, "w", newline="", encoding="utf-8") as f:
+            csv.DictWriter(f, fieldnames=CSV_COLS).writeheader()
         self.ev("开始记录")
+
+    def on_telem(self, t):
+        row = dict(t, age_ms=t["age10"] * 10)
+        with open(self.telem_path, "a", newline="", encoding="utf-8") as f:
+            csv.DictWriter(f, fieldnames=CSV_COLS, extrasaction="ignore").writerow(row)
 
     def ev(self, msg):
         line = "%s  %s" % (time.strftime("%H:%M:%S"), msg)
@@ -783,12 +800,6 @@ class Recorder:
 
     def finish(self):
         try:
-            if self.rows:
-                with open(os.path.join(self.dir, "telemetry.csv"), "w",
-                          newline="", encoding="utf-8") as f:
-                    wr = csv.DictWriter(f, fieldnames=list(self.rows[0].keys()))
-                    wr.writeheader()
-                    wr.writerows(self.rows)
             self.ev("结束记录，共 %d 帧" % self.n)
             with open(os.path.join(self.dir, "events.log"), "w", encoding="utf-8") as f:
                 f.write("\n".join(self.events) + "\n")
@@ -1117,9 +1128,11 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             st_conn["rec_fid"] = -1
             rec_btn.config(text="录制 ■")
 
-    rec_btn = mkbtn(bottom, "录制 ●", toggle_rec, 8)
+    record_bar = tk.Frame(root, bg=BG)
+    record_bar.pack(side="bottom", fill="x", padx=8)
+    rec_btn = mkbtn(record_bar, "录制 ●", toggle_rec, 8)
     rec_btn.pack(side="left", padx=3)
-    mkbtn(bottom, "打开记录夹",
+    mkbtn(record_bar, "打开记录夹",
           lambda: (os.startfile(rec_dir) if (os.name == "nt" and os.path.isdir(rec_dir)) else None),
           11).pack(side="left", padx=3)
     mkbtn(bottom, "存图", lambda: save_png(), 7).pack(side="left", padx=3)
@@ -1131,14 +1144,17 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
     photo = {"img": None}
 
     # ---------- 连接 ----------
-    def close_conn(msg="未连接"):
-        if st_conn["rec"]:
+    def close_conn(msg="未连接", preserve=False):
+        if not preserve:
+            st_conn["retry"] = None
+        if st_conn["rec"] and not preserve:
             try:
                 d = st_conn["rec"].finish()
                 _log("断开时保存记录: " + d)
             except Exception:
                 pass
             st_conn["rec"] = None
+            rec_btn.config(text="录制 ●")
         p = st_conn["port_handle"]
         if p:
             try:
@@ -1153,10 +1169,10 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         st_conn.update(port_handle=None, fcsv=None, wr=None, port=None)
         status_lbl.config(text=msg, fg="#ffb74d")
 
-    def open_conn(port, baud_val):
-        close_conn()
+    def open_conn(port, baud_val, retry=False):
+        close_conn(preserve=retry)
         try:
-            p = open_port(port, baud_val)
+            p = open_port(port, baud_val, timeout=0)
         except Exception as e:
             st_conn["msg"] = str(e)
             status_lbl.config(text="连接失败：%s" % e, fg="#ff5252")
@@ -1165,20 +1181,35 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         st_conn["port"] = port
         st_conn["baud"] = baud_val
         parser.__init__()
+        st.expect = 0
+        st.chunks.clear()
+        st.gray = None
+        st_conn["image_base"] = st.images
+        st_conn["retry"] = None
         if csv_path:
-            st_conn["fcsv"] = open(csv_path, "w", newline="", encoding="utf-8")
-            st_conn["wr"] = csv.DictWriter(st_conn["fcsv"], fieldnames=CSV_COLS)
-            st_conn["wr"].writeheader()
+            try:
+                append = retry and os.path.isfile(csv_path) and os.path.getsize(csv_path)
+                st_conn["fcsv"] = open(csv_path, "a" if append else "w", newline="", encoding="utf-8")
+                st_conn["wr"] = csv.DictWriter(st_conn["fcsv"], fieldnames=CSV_COLS)
+                if not append:
+                    st_conn["wr"].writeheader()
+            except OSError as e:
+                _log("CSV 打开失败: %r" % e)
         status_lbl.config(text="已连接 %s @%d" % (port, baud_val), fg="#8fe388")
         # x=全关 → b/v=老固件的开关 → B/V=新固件的幂等强制开
         # （这样烧了旧固件也能用，烧了新固件更稳）
-        for ch in b"xbvBV":
-            send(bytes([ch]))
-            time.sleep(0.12)
+        def init_command(ch):
+            if st_conn["port_handle"] is p:
+                send(bytes([ch]))
+
+        for index, ch in enumerate(b"xbvBV"):
+            root.after(index * 120, init_command, ch)
         st_conn["need_image_since"] = time.time() + 3.0
         st_conn["last_rx"] = time.time()
         _log("已连接 %s @%d" % (port, baud))
-        if record_on:
+        if retry and st_conn["rec"]:
+            st_conn["rec"].ev("串口已重新打开 " + port)
+        if record_on and not retry:
             try:
                 st_conn["rec"] = Recorder(rec_dir)
                 st_conn["rec_fid"] = -1
@@ -1377,7 +1408,13 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             tgt += "  %s %s" % ("L" if corner & 4 else "R", ("", "approach", "corner", "clear")[corner & 3])
         if 'ring_state' in t:
             phase = ('待机','确认','入环','环内','出环','冷却')[t['ring_state'] % 6]
-            tgt += f"\n环岛 {phase}  方向 {t['ring_side']:+d}  {t['ring_ms']}ms  超时 {t['ring_fault']}"
+            side_name = {-1: "左", 0: "无", 1: "右"}
+            evidence = side_name.get(t["ring_evid"], "未知")
+            active_side = side_name.get(t["ring_side"], "未知")
+            tgt += (f"\n环岛候选 {evidence}  控制 {phase} / {active_side}"
+                    f"  {t['ring_ms']}ms  超时 {t['ring_fault']}")
+        else:
+            tgt += "\n环岛候选未收到扩展遥测"
         vision_lbl.config(text=(
             "误差 err  %8.2f px   滤波 err_f %8.2f\n"
             "预瞄      %8.2f / %.2f\n"
@@ -1435,14 +1472,27 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
 
     root.bind("<Key>", on_key)
 
+    def retry_link(reason):
+        port, bv = st_conn["port"], st_conn["baud"]
+        _log(reason)
+        if st_conn["rec"]:
+            st_conn["rec"].ev(reason)
+        close_conn(reason, preserve=True)
+        st_conn["retry"] = (port, bv, time.monotonic() + 1.0)
+
     def _pump_once():
+        retry = st_conn.get("retry")
+        if retry and time.monotonic() >= retry[2]:
+            port, bv, _ = retry
+            if not open_conn(port, bv, retry=True):
+                st_conn["retry"] = (port, bv, time.monotonic() + 3.0)
         p = st_conn["port_handle"]
-        if p:
+        if p and not demo:
             try:
                 data = p.read(4096)
             except Exception as e:
                 data = b""
-                st_conn["msg"] = "串口错误: %s" % e
+                retry_link("串口读取失败，正在重连: %s" % e)
             if data:
                 st_conn["last_rx"] = time.time()
                 for ftype, body in parser.feed(data):
@@ -1450,6 +1500,11 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                         t = parse_telem(body)
                         if t:
                             st.on_telem(t)
+                            if st_conn["rec"]:
+                                try:
+                                    st_conn["rec"].on_telem(t)
+                                except OSError as e:
+                                    st_conn["rec"].ev("遥测写入失败: %r" % e)
                             wr = st_conn["wr"]
                             if wr:
                                 row = dict(t)
@@ -1538,7 +1593,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             draw_placeholder()
 
         # 连上了却一直没图：每 4 秒幂等补发一次 V（不会把图像关掉）
-        if st_conn["port_handle"] and parser.frames > 0 and st.images == 0:
+        if st_conn["port_handle"] and parser.frames > 0 and st.images == st_conn.get("image_base", 0):
             if not st_conn["need_image_since"]:
                 st_conn["need_image_since"] = now + 3.0
             elif now > st_conn["need_image_since"] and now - st_conn["last_nudge"] > 4.0:
@@ -1554,8 +1609,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                                   fg="#ff5252")
             if idle > 8.0:
                 _log("链路静默 %.1fs，尝试重连（累计字节 %d）" % (idle, parser.bytes_in))
-                st_conn["last_rx"] = now
-                root.after(10, auto_connect)
+                retry_link("链路静默，正在重连 " + st_conn["port"])
 
         if now - st_conn["last_draw"] > 0.12:
             st_conn["last_draw"] = now
@@ -1563,8 +1617,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             draw_image()
             draw_wave()
             # 行车记录：每来一帧新图存一张（带叠加层），回放时能看清当时算法看到的画面
-            if st_conn["rec"] is not None and st.gray is not None and st.fid != st_conn["rec_fid"]:
-                st_conn["rec_fid"] = st.fid
+            if st_conn["rec"] is not None and st.gray is not None and st.images != st_conn["rec_fid"]:
+                st_conn["rec_fid"] = st.images
                 r = build_rgb()
                 if r:
                     st_conn["rec"].add(r[0], r[1], r[2], st.telem)
@@ -1740,6 +1794,9 @@ def selftest():
     os.makedirs(tmp, exist_ok=True)
     try:
         rec = Recorder(tmp)
+        rec.on_telem(t)
+        with open(rec.telem_path, encoding="utf-8") as f:
+            assert len(list(csv.DictReader(f))) == 1
         rec.add(w, h, rgb, dict(t_ms=1234, err=1.5, err_f=1.2, steer=0.1, speed=0.5,
                                 lane=0, lost=0, valid=1, duty_l=100, duty_r=90, fps=30))
         d = rec.finish()
