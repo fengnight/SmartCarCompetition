@@ -35,6 +35,7 @@ static double now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC; }
 
 #include "camera.h"
 #include "control.h"
+extern volatile float circle_feedforward;
 #include "car_model.h"
 #include "track.h"
 #include "vision_port.h"
@@ -141,6 +142,7 @@ static void run_track(const char *csv_path, float seconds)
         in.lane_status = lane;
         in.valid = valid;
         in.lost = lost;
+        in.circle_bias = 0;
         in.updated = vision_updated;   /* 只有视觉出帧那一拍才算新数据 */
         control_output_t out = control_update(&cst, &cp, &in, dt);
         vision_updated = 0;
@@ -218,6 +220,7 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
         in.lane_status = lane;
         in.valid = !m7_0_data.lost_lane_flag;
         in.lost = m7_0_data.lost_lane_flag != 0;
+        in.circle_bias = circle_feedforward;
         in.updated = 1;               /* 一帧一算 */
         control_output_t out = control_update(&cst, &cp, &in, 0.02f);
 
@@ -292,3 +295,5 @@ int main(int argc, char **argv)
     printf("\n仿真结束。\n");
     return 0;
 }
+
+int circle_drive_enabled(void) { return 1; }

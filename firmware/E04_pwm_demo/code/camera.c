@@ -1353,6 +1353,11 @@ Search_intension_t circle_search_intension = SERACH_INTENSION_NORMOL;
  * @brief 图像处理函数,负责处理的逻辑
  */
 // 【每帧入口】从图像搜线、分类并计算预瞄误差，结果写入共享数据 m7_0_data。
+#include "circle_drive.h"
+static circle_progress_t circle_progress;
+volatile float circle_feedforward;
+extern int circle_drive_enabled(void);
+
 void image_process()
 {
     binary_clear();
@@ -1494,7 +1499,13 @@ void image_process()
     static int circle_cool_down_cnt = 0;
     circle_cool_down_cnt--;
     circle_cool_down_cnt = fast_max(circle_cool_down_cnt, 0);
-    if (center_end_row < 31 && fast_abs(avr_err) < 2 && m7_0_data.circle_status == CIRCLE_NONE && circle_cool_down_cnt == 0)//CIRCLE_NONE时会从这里进入
+    if (!circle_drive_enabled()) {
+        __circle_wait_cnt = 0;
+        m7_0_data.cmd_go_circle = CMD_NONE;
+        m7_0_data.circle_status = CIRCLE_NONE;
+        m7_0_data.circle_type = CIRCLE_TYPE_NONE;
+    }
+    else if (center_end_row < 31 && fast_abs(avr_err) < 2 && m7_0_data.circle_status == CIRCLE_NONE && circle_cool_down_cnt == 0)//CIRCLE_NONE时会从这里进入
     {
         possible_circle_type = circle_process(last_start_x);
         m7_0_data.circle_type = CIRCLE_TYPE_NONE;
@@ -1533,8 +1544,8 @@ void image_process()
         if (__circle_wait_cnt > circle_center_delay)/*circle_prosses_second(last_start_x, possible_circle_type) || */
         {
             m7_0_data.circle_status = CIRCLE_TURN_IN;
-            if (possible_circle_type == CIRCLE_TYPE_LEFT) { m7_0_data.turn_degree = -30; }
-            else if (possible_circle_type == CIRCLE_TYPE_RIGHT) { m7_0_data.turn_degree = 30; }
+            if (m7_0_data.circle_type == CIRCLE_TYPE_LEFT) { m7_0_data.turn_degree = -30; }
+            else if (m7_0_data.circle_type == CIRCLE_TYPE_RIGHT) { m7_0_data.turn_degree = 30; }
             m7_0_data.cmd_go_circle = CMD_SET;
         }
     }
@@ -1601,11 +1612,12 @@ void image_process()
 
     // 【输出更新】检查跟踪状态，随后置 cam_err_updated 通知读取方。
     //丢线处理
-    if (!check_lost_lane(tracked_point))//不丢线
-    {
-        m7_0_data.cam_err_updated = 1;
+    (void)check_lost_lane(tracked_point);
+    circle_feedforward = circle_step(&circle_progress, tracked_point, center_end_row);
+    if (m7_0_data.circle_status == CIRCLE_WAIT_MID ||
+        m7_0_data.circle_status == CIRCLE_TURN_IN ||
+        m7_0_data.circle_status == CIRCLE_OUT) {
+        if (tracked_point > 0) m7_0_data.lane_status = LANE_CIRCLE;
     }
-    else {
-        m7_0_data.cam_err_updated = 1;
-    }
+    m7_0_data.cam_err_updated = 1;
 }

@@ -3,6 +3,7 @@
 #include "app.h"
 #include "camera.h"
 #include "control.h"
+extern volatile float circle_feedforward;
 #include "vision_port.h"
 #include "bsp_motor.h"
 #include "bsp_camera.h"
@@ -137,6 +138,7 @@ void app_tick(void)
 
     /* 视觉是不是刚出了新的一帧：控制器的滤波/微分/丢线保持只在此时更新，
      * 这样 5ms 的控制周期就不会把 20ms 的视觉帧反复差分放大成噪声。 */
+    in.circle_bias = circle_feedforward;
     in.updated = (m7_0_data.cam_err_updated != 0);
     if (in.updated) {
         m7_0_data.cam_err_updated = 0;
@@ -188,3 +190,5 @@ void app_tick(void)
     s_duty_r = (int)(s_out.wheel_r * 10000.0f);
     bsp_motor_set(s_duty_l, s_duty_r);
 }
+
+int circle_drive_enabled(void) { return app_is_enabled() && dbg_mode() == DBG_RUN; }

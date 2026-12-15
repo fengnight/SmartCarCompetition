@@ -99,6 +99,7 @@ control_output_t control_update(control_state_t *st,
             float u = p->steer_ki * st->err_i
                     + p->steer_kp * ep
                     + p->steer_kd * st->deriv;
+            if (in->lane_status == LANE_CIRCLE) u += in->circle_bias;
             st->steer_cmd = clampf(u, -p->steer_max, p->steer_max);
         } else {
             st->hold_cnt++;

@@ -70,6 +70,7 @@ typedef struct {
     int   lane_status;    /* 路段分类（见 common_var.h 的 LANE_xxx） */
     int   valid;          /* 本帧误差能不能用：1 能用 / 0 不能用 */
     int   lost;           /* 是否持续丢线 */
+    float circle_bias; /* signed normalized steering */
     int   updated;        /* ★ 视觉是不是刚出了新的一帧（滤波/微分/丢线只在此时算） */
 } control_input_t;
 
