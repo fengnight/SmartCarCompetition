@@ -17,32 +17,34 @@
  * ============================================================ */
 static const param_desc_t s_desc[] = {
     /* ---------- 转向 PD ---------- */
-    { "kp",     &g_control_params.steer_kp,       0, 0.0100f, 0.0000f,   0.1000f, 0.0010f, 0.0050f, 4 },
-    { "ki",     &g_control_params.steer_ki,       0, 0.0000f, 0.0000f,   0.0200f, 0.0002f, 0.0010f, 4 },
-    { "kd",     &g_control_params.steer_kd,       0, 0.0004f, 0.0000f,   0.0100f, 0.0001f, 0.0005f, 4 },
-    { "lpf",    &g_control_params.err_lpf,        0, 0.5500f, 0.0500f,   1.0000f, 0.0500f, 0.1000f, 2 },
-    { "elim",   &g_control_params.err_limit,      0, 80.00f,  10.00f,   200.00f,  5.0000f, 20.000f, 0 },
-    { "smax",   &g_control_params.steer_max,      0, 0.8500f, 0.2000f,   1.0000f, 0.0500f, 0.2000f, 2 },
-    { "dead",   &g_control_params.err_dead,       0, 2.0000f, 0.0000f,   20.000f, 0.5000f, 2.0000f, 1 },
-    { "dlim",   &g_control_params.d_limit,        0, 800.00f, 50.00f,   5000.00f, 25.000f, 100.00f, 0 },
+    /* 步长：step_lo = KEY_L/KEY_R 细调，step_hi = KEY_A/KEY_B 粗调（约 10 倍）。
+     * 细调一律按“能在屏上看见最后一位变化”来给：kp 一按 0.0001。 */
+    { "kp",     &g_control_params.steer_kp,       0, 0.0100f, 0.0000f,   0.1000f, 0.0001f,  0.0010f, 4 },
+    { "ki",     &g_control_params.steer_ki,       0, 0.0000f, 0.0000f,   0.0200f, 0.00005f, 0.0005f, 5 },
+    { "kd",     &g_control_params.steer_kd,       0, 0.0004f, 0.0000f,   0.0100f, 0.00005f, 0.0005f, 5 },
+    { "lpf",    &g_control_params.err_lpf,        0, 0.5500f, 0.0500f,   1.0000f, 0.0100f,  0.0500f, 2 },
+    { "elim",   &g_control_params.err_limit,      0, 80.00f,  10.00f,   200.00f,  1.0000f,  10.000f, 0 },
+    { "smax",   &g_control_params.steer_max,      0, 0.8500f, 0.2000f,   1.0000f, 0.0100f,  0.1000f, 2 },
+    { "dead",   &g_control_params.err_dead,       0, 2.0000f, 0.0000f,   20.000f, 0.1000f,  1.0000f, 1 },
+    { "dlim",   &g_control_params.d_limit,        0, 800.00f, 50.00f,   5000.00f, 5.0000f,  50.000f, 0 },
     /* ---------- 丢线 / 差速 ---------- */
-    { "hold",   &g_control_params.lost_hold,      0, 0.9700f, 0.5000f,   1.0000f, 0.0100f, 0.0500f, 3 },
-    { "diff",   &g_control_params.diff_gain,      0, 0.8500f, 0.1000f,   1.5000f, 0.0500f, 0.2000f, 2 },
+    { "hold",   &g_control_params.lost_hold,      0, 0.9700f, 0.5000f,   1.0000f, 0.0010f,  0.0100f, 3 },
+    { "diff",   &g_control_params.diff_gain,      0, 0.8500f, 0.1000f,   1.5000f, 0.0100f,  0.1000f, 2 },
     /* ---------- 速度 ---------- */
-    { "vbase",  &g_control_params.base_speed,     0, 0.5500f, 0.1000f,   1.0000f, 0.0500f, 0.1000f, 2 },
-    { "vturn",  &g_control_params.speed_turn,     0, 0.3600f, 0.1000f,   1.0000f, 0.0500f, 0.1000f, 2 },
-    { "vshort", &g_control_params.speed_short,    0, 0.3000f, 0.1000f,   1.0000f, 0.0500f, 0.1000f, 2 },
-    { "vega",   &g_control_params.speed_err_gain, 0, 0.3000f, 0.0000f,   1.0000f, 0.0500f, 0.1000f, 2 },
-    { "vmin",   &g_control_params.min_speed,      0, 0.2800f, 0.0000f,   1.0000f, 0.0500f, 0.1000f, 2 },
-    { "slew",   &g_control_params.speed_slew,     0, 2.0000f, 0.2000f,   5.0000f, 0.1000f, 0.5000f, 2 },
+    { "vbase",  &g_control_params.base_speed,     0, 0.5500f, 0.1000f,   1.0000f, 0.0100f,  0.0500f, 2 },
+    { "vturn",  &g_control_params.speed_turn,     0, 0.3600f, 0.1000f,   1.0000f, 0.0100f,  0.0500f, 2 },
+    { "vshort", &g_control_params.speed_short,    0, 0.3000f, 0.1000f,   1.0000f, 0.0100f,  0.0500f, 2 },
+    { "vega",   &g_control_params.speed_err_gain, 0, 0.3000f, 0.0000f,   1.0000f, 0.0100f,  0.0500f, 2 },
+    { "vmin",   &g_control_params.min_speed,      0, 0.2800f, 0.0000f,   1.0000f, 0.0100f,  0.0500f, 2 },
+    { "slew",   &g_control_params.speed_slew,     0, 2.0000f, 0.2000f,   5.0000f, 0.0500f,  0.2000f, 2 },
     /* ---------- 视觉（原 params.c） ---------- */
-    { "ratio",  &ratio_thres,          1, 160.00f, 20.00f,  250.00f,  5.0000f, 20.000f, 0 },
-    { "black",  &black_thres,          1, 100.00f, 20.00f,  250.00f,  5.0000f, 20.000f, 0 },
-    { "far1",   &track_far_1,          1, 55.00f,  0.000f,  119.00f,  1.0000f, 5.0000f, 0 },
-    { "far2",   &track_far_2,          1, 70.00f,  0.000f,  119.00f,  1.0000f, 5.0000f, 0 },
+    { "ratio",  &ratio_thres,          1, 160.00f, 20.00f,  250.00f,  1.0000f, 10.000f, 0 },
+    { "black",  &black_thres,          1, 100.00f, 20.00f,  250.00f,  1.0000f, 10.000f, 0 },
+    { "far1",   &track_far_1,          1, 55.00f,  0.000f,  119.00f,  1.0000f, 2.0000f, 0 },
+    { "far2",   &track_far_2,          1, 70.00f,  0.000f,  119.00f,  1.0000f, 2.0000f, 0 },
     { "cdelay", &circle_center_delay,  1, 10.00f,  0.000f,  100.00f,  1.0000f, 5.0000f, 0 },
     { "nbreak", &n_break_area,         1, 1.000f,  0.000f,  4.000f,   1.0000f, 1.0000f, 0 },
-    { "tratio", &track_ratio,          0, 0.2000f, 0.0000f, 1.0000f,  0.0500f, 0.1000f, 2 },
+    { "tratio", &track_ratio,          0, 0.2000f, 0.0000f, 1.0000f,  0.0100f, 0.1000f, 2 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
