@@ -19,9 +19,19 @@ camera.c 在 center_end_row < 45、平均误差绝对值 < 6 且有中心线时�
 
 ## 参数和图传
 
-Flash v3 支持读取校验通过的 v2 参数，新参数用默认值。写回 v3 前建议导出原调参记录，旧版固件不认识 v3。ring_en 默认 1，设 0 可禁用环岛。rconf、rturn、rloop、rexit、rcool、rmax 单位 ms，roff 单位 px，rsteer 为入环转向幅值，rspeed 为速度上限。旧 cdelay 保留用于兼容存档，不再参与确认。rmax 最多 7000，设置时须给各阶段留足时间。
+Flash 记录版本 **v4**（`PS_VERSION=4`，容量 40 项）：能读校验通过的 **v2 / v3** 记录，缺的参数用编译默认值补上；
+写回 v4 之后，旧固件（v2/v3 参数表）不认识，回退前请先把参数导出。ring_en 默认 1，设 0 可禁用环岛。rconf、rturn、rloop、rexit、rcool、rmax 单位 ms，roff 单位 px，rsteer 为入环转向幅值，rspeed 为速度上限。旧 cdelay 保留用于兼容存档，不再参与确认。rmax 最多 7000，设置时须给各阶段留足时间。
 
 TELEM 保留原 56 字节前缀，增加 12 字节小端 BbbbII，依次为 ring_state、ring_side、ring_mode、ring_evid、ring_ms、ring_fault。左 -1，右 +1。ring_ms 是本相位耗时。上位机兼容旧帧。以 ring_state 为准，旧 circle 字段只用于兼容。
+
+## 构建与验证（本分支实测）
+
+| 项目 | 结果 |
+|---|---|
+| 固件编译 | 99 个源文件，**0 warning / 0 error**，FLASH 130,236 B（49.7%）、RAM 42,432 B（65.8%） |
+| 烧录文件 | `firmware/build_output/E04_pwm_demo.hex`（本分支重新生成） |
+| `tests/circle.cmd` | 通过：环岛状态机（左右方向、计时回绕、持续误触发、反向证据、断帧、缺出口、总超时、禁用）+ 直角弯单测 + 63 帧 LUT 回放 |
+| 63 帧回放 | 处理 63 帧（失败 0），平均 \|cam_err\| 34.33 px，CSV 含 `corner_angle_rad` / `corner_phase` |
 
 ## 验证边界
 
