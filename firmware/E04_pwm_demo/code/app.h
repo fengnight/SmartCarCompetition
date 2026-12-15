@@ -1,5 +1,7 @@
 #ifndef APP_H
 #define APP_H
+#include "ring_ctrl.h"
+ring_state_t app_ring_snapshot(void);
 
 /* ============================================================
  * app.h —— 应用层接口

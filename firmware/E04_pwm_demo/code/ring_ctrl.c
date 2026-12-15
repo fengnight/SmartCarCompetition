@@ -1,0 +1,86 @@
+#include "ring_ctrl.h"
+
+ring_params_t ring_params = {1,100,400,1100,300,800,7000,6,0.75f,0.32f};
+ring_frame_t ring_frame;
+volatile int ring_mode;
+
+static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
+{
+    s->phase = phase;
+    s->since = now;
+    s->hits = 0;
+    ring_mode = phase == R_LOOP ? s->side : 0;
+    if (phase == R_IDLE) s->side = 0;
+}
+
+static void abort_ring(ring_state_t *s, uint32_t now)
+{
+    ++s->faults;
+    s->blocked = 1; /* require clear evidence before rearming */
+    enter(s, R_IDLE, now);
+}
+
+void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring_frame_t *f)
+{
+    const ring_params_t *p = &ring_params;
+    uint32_t elapsed = now - s->since;
+    int side = f->tracked ? f->evidence : 0;
+    int edge = s->side < 0 ? f->left : f->right;
+    if (!enabled || !p->en) {
+        enter(s, R_IDLE, now);
+        s->blocked = 0;
+        return;
+    }
+    if (s->phase != R_IDLE && now - s->started >= (uint32_t)p->max_ms) {
+        abort_ring(s, now);
+        return;
+    }
+    if (fresh) s->last_frame = now;
+    if (s->phase >= R_TURN_IN && s->phase <= R_EXIT && now - s->last_frame >= 150u) {
+        abort_ring(s, now);
+        return;
+    }
+    switch (s->phase) {
+    case R_IDLE:
+        if (!fresh) break;
+        if (s->blocked) {
+            if (!side && f->tracked && elapsed >= (uint32_t)p->cool_ms) s->blocked = 0;
+        } else if (side) {
+            s->side = side;
+            s->started = now;
+            enter(s, R_CONFIRM, now);
+        }
+        break;
+    case R_CONFIRM:
+        if (now - s->last_frame >= 150u || (fresh && side != s->side))
+            enter(s, R_IDLE, now);
+        else if (fresh && elapsed >= (uint32_t)p->conf_ms)
+            enter(s, R_TURN_IN, now);
+        break;
+    case R_TURN_IN:
+        if (fresh) {
+            if (f->tracked && edge >= 0 && !f->straight) ++s->hits;
+            else s->hits = 0;
+        }
+        if (elapsed >= (uint32_t)p->turn_ms) {
+            if (s->hits >= 2) enter(s, R_LOOP, now);
+            else abort_ring(s, now);
+        }
+        break;
+    case R_LOOP:
+        if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
+            abort_ring(s, now);
+        } else if (fresh && elapsed >= (uint32_t)p->loop_ms) {
+            if (f->tracked && (edge < 0 || f->straight)) ++s->hits;
+            else s->hits = 0;
+            if (s->hits >= 3) enter(s, R_EXIT, now);
+        }
+        break;
+    case R_EXIT:
+        if (elapsed >= (uint32_t)p->exit_ms) enter(s, R_COOLDOWN, now);
+        break;
+    case R_COOLDOWN:
+        if (elapsed >= (uint32_t)p->cool_ms) enter(s, R_IDLE, now);
+        break;
+    }
+}

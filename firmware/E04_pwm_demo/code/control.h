@@ -1,5 +1,6 @@
 #ifndef CONTROL_H
 #define CONTROL_H
+#include "ring_ctrl.h"
 
 /* ============================================================
  * control.h —— 控制算法（仿真和实车共用这一份）
@@ -70,6 +71,7 @@ typedef struct {
     int   lane_status;    /* 路段分类（见 common_var.h 的 LANE_xxx） */
     int   valid;          /* 本帧误差能不能用：1 能用 / 0 不能用 */
     int   lost;           /* 是否持续丢线 */
+    float ring_cap;
     float circle_bias; /* signed normalized steering */
     int   updated;        /* ★ 视觉是不是刚出了新的一帧（滤波/微分/丢线只在此时算） */
 } control_input_t;
@@ -83,6 +85,7 @@ typedef struct {
 } control_output_t;
 
 extern control_params_t g_control_params;
+void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f);
 
 void control_init(control_state_t *st);
 control_output_t control_update(control_state_t *st,

@@ -49,10 +49,11 @@ TELEM_FIELDS = ["t_ms", "frames", "fps", "vis_us",
                 "mode", "lane", "lost", "valid", "cam_ok", "circle",
                 "age10", "rsv"]
 TELEM_LEN = struct.calcsize(TELEM_FMT)
+RING_FIELDS = ["ring_state", "ring_side", "ring_mode", "ring_evid", "ring_ms", "ring_fault"]
 
 CSV_COLS = ["t_ms", "fps", "err", "err1", "err2", "lane", "lost", "valid",
             "steer", "speed", "duty_l", "duty_r", "vis_us", "mode",
-            "err_f", "wheel_l", "wheel_r", "age_ms", "cam_ok", "circle"]
+            "err_f", "wheel_l", "wheel_r", "age_ms", "cam_ok", "circle"] + RING_FIELDS
 
 
 # ----------------------------------------------------------------------
@@ -160,7 +161,10 @@ class Parser:
 def parse_telem(body):
     if len(body) < TELEM_LEN:
         return None
-    return dict(zip(TELEM_FIELDS, struct.unpack(TELEM_FMT, body[:TELEM_LEN])))
+    result = dict(zip(TELEM_FIELDS, struct.unpack(TELEM_FMT, body[:TELEM_LEN])))
+    if len(body) >= 68:
+        result.update(zip(RING_FIELDS, struct.unpack_from("<BbbbII", body, 56)))
+    return result
 
 
 def parse_vision(body):
@@ -1368,6 +1372,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         tgt = ""
         if v:
             tgt = "  跟踪点 " + " ".join("(%d,%d)" % p for p in v["tgt"] if p[0] >= 0)
+        if 'ring_state' in t:
+            phase = ('待机','确认','入环','环内','出环','冷却')[t['ring_state'] % 6]
+            tgt += f"\n环岛 {phase}  方向 {t['ring_side']:+d}  {t['ring_ms']}ms  超时 {t['ring_fault']}"
         vision_lbl.config(text=(
             "误差 err  %8.2f px   滤波 err_f %8.2f\n"
             "预瞄      %8.2f / %.2f\n"
@@ -1641,6 +1648,8 @@ def selftest():
     got = parse_telem(body)
     assert got["duty_l"] == 7100 and got["err"] == 12.5, got
     assert TELEM_LEN == 56, TELEM_LEN
+    ext = parse_telem(body + struct.pack("<BbbbII", 3,-1,-1,0,123,4))
+    assert ext["ring_side"] == -1 and ext["ring_ms"] == 123 and ext["ring_fault"] == 4
 
     gw, gh = 94, 60
     nib = bytearray()

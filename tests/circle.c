@@ -1,36 +1,64 @@
 #include <assert.h>
-#include "circle_drive.h"
 #include "control.h"
+#include "common_var.h"
 
-int main(void) {
-    for (int side=-1; side<=1; side+=2) {
-        circle_progress_t progress = {0};
-        control_state_t state;
-        control_init(&state);
+static void exercise(int side, uint32_t start)
+{
+    ring_state_t s = {0};
+    ring_frame_t frame = {side,2,70,118,0};
+    control_state_t st;
+    control_init(&st);
+    for (unsigned ms=0; ms<=2800; ms+=5) {
+        int fresh = ms%20 == 0;
+        if (ms >= 1600) frame.left = frame.right = -1;
+        ring_tick(&s, start+ms, 1, fresh, &frame);
         control_input_t in = {0};
-        in.updated = in.valid = 1;
-        in.lane_status = LANE_CIRCLE;
-        m7_0_data.circle_type = side<0 ? CIRCLE_TYPE_LEFT : CIRCLE_TYPE_RIGHT;
-        m7_0_data.circle_status = CIRCLE_TURN_IN;
-        m7_0_data.cmd_go_circle = CMD_SET;
-        m7_0_data.lane_status = LANE_LONG_STRAIGHT;
-        m7_0_data.cam_err = 0;
-        in.circle_bias = circle_step(&progress,2,20);
-        control_output_t out = control_update(&state,&g_control_params,&in,0.02f);
-        assert(side*(out.wheel_l-out.wheel_r)>0);
-        assert(m7_0_data.cmd_go_circle==CMD_WAITING);
-        m7_0_data.cam_err = side*12;
-        for(int i=0;i<4;i++) circle_step(&progress,2,20);
-        assert(m7_0_data.cmd_go_circle==CMD_EXECUTING);
-        m7_0_data.circle_status = CIRCLE_OUT;
-        assert(side*circle_step(&progress,2,20)>0);
-        m7_0_data.cam_err = 0;
-        circle_step(&progress,2,20);
-        circle_step(&progress,1,20);
-        for(int i=0;i<2;i++) circle_step(&progress,2,20);
-        assert(m7_0_data.cmd_go_circle==CMD_EXECUTING);
-        assert(circle_step(&progress,2,20)==0);
-        assert(m7_0_data.cmd_go_circle==CMD_NONE);
+        in.updated = fresh;
+        in.valid = 1;
+        in.lane_status = LANE_LONG_STRAIGHT;
+        ring_apply(&in,&s,&frame);
+        control_output_t out = control_update(&st,&g_control_params,&in,.005f);
+        if (ms < 100) assert(s.phase==R_CONFIRM && !in.circle_bias);
+        else if (ms < 500) {
+            assert(s.phase==R_TURN_IN && side*(out.wheel_l-out.wheel_r)>0);
+            assert(out.speed<=ring_params.speed);
+        } else if (ms < 1600) {
+            assert(s.phase==R_LOOP && side*in.cam_err==18 && !in.circle_bias);
+        } else if (ms==1640) assert(s.phase==R_EXIT && !ring_mode);
+        if (ms==1940) assert(s.phase==R_COOLDOWN);
+        if (ms==2740) assert(s.phase==R_IDLE && !s.faults);
+        if (ms==2000) frame.evidence=0;
     }
+}
+int main(void)
+{
+    exercise(-1,0);
+    exercise(1,UINT32_MAX-200);
+    ring_state_t s={0};
+    ring_frame_t f={-1,2,70,118,1};
+    for (int i=0;i<600;i++) ring_tick(&s,20*i,1,1,&f);
+    assert(s.phase==R_IDLE && s.blocked && s.faults==1 && !ring_mode);
+    ring_tick(&s,12000,0,0,&f);
+    ring_tick(&s,12020,1,1,&f);
+    ring_tick(&s,12120,1,0,&f);
+    assert(s.phase==R_CONFIRM);
+    f.evidence=1;
+    ring_tick(&s,12125,1,1,&f);
+    assert(s.phase==R_IDLE);
+    ring_tick(&s,12200,1,1,&f);
+    ring_tick(&s,12300,1,1,&f);
+    ring_tick(&s,12450,1,0,&f);
+    assert(s.phase==R_IDLE && s.faults==2);
+    ring_tick(&s,12500,0,0,&f);
+    f.straight=0;
+    for (int i=0;i<=400;i++) ring_tick(&s,13000+i*20,1,1,&f);
+    assert(s.phase==R_IDLE && !ring_mode && s.faults==3);
+    ring_params.en=0;
+    for (int i=0;i<10;i++) ring_tick(&s,22000+i*20,1,1,&f);
+    assert(s.phase==R_IDLE);
+    ring_params.en=1;
+    ring_tick(&s,23000,1,1,&f);
+    ring_tick(&s,30000,1,1,&f);
+    assert(s.phase==R_IDLE && s.faults==4);
     return 0;
 }

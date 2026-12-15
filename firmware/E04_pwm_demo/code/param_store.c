@@ -1,3 +1,4 @@
+#include "ring_ctrl.h"
 #include "zf_common_headfile.h"
 #include "config.h"
 #include "app.h"
@@ -45,6 +46,16 @@ static const param_desc_t s_desc[] = {
     { "cdelay", &circle_center_delay,  1, 10.00f,  0.000f,  100.00f,  1.0000f, 5.0000f, 0 },
     { "nbreak", &n_break_area,         1, 1.000f,  0.000f,  4.000f,   1.0000f, 1.0000f, 0 },
     { "tratio", &track_ratio,          0, 0.2000f, 0.0000f, 1.0000f,  0.0100f, 0.1000f, 2 },
+    { "ring_en", &ring_params.en, 1, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0 },
+    { "rconf", &ring_params.conf_ms, 1, 100.0f, 40.0f, 300.0f, 5.0f, 20.0f, 0 },
+    { "rturn", &ring_params.turn_ms, 1, 400.0f, 250.0f, 700.0f, 10.0f, 50.0f, 0 },
+    { "rloop", &ring_params.loop_ms, 1, 1100.0f, 600.0f, 2500.0f, 20.0f, 100.0f, 0 },
+    { "rexit", &ring_params.exit_ms, 1, 300.0f, 150.0f, 600.0f, 10.0f, 50.0f, 0 },
+    { "rcool", &ring_params.cool_ms, 1, 800.0f, 300.0f, 2000.0f, 20.0f, 100.0f, 0 },
+    { "rmax", &ring_params.max_ms, 1, 7000.0f, 4000.0f, 7000.0f, 100.0f, 500.0f, 0 },
+    { "roff", &ring_params.offset_px, 1, 6.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
+    { "rsteer", &ring_params.steer, 0, 0.75f, 0.3f, 0.85f, 0.01f, 0.05f, 2 },
+    { "rspeed", &ring_params.speed, 0, 0.32f, 0.25f, 0.45f, 0.01f, 0.05f, 2 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -53,12 +64,13 @@ static const param_desc_t s_desc[] = {
  * 2. Flash 记录
  * ------------------------------------------------------------
  * 放在 256KB Flash 的最后一页（4KB）。CH32V30x 的 FLASH_ErasePage 是按 4KB 页擦的，
- * 所以整页擦掉再写；一页够放 24 个 float，将来加参数也不用换地址。
+ * 所以整页擦掉再写；一页够放 40 个 float，将来加参数也不用换地址。
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      2u
-#define PS_MAX          24
+#define PS_VERSION      3u
+#define PS_MAX          40
+typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
 #ifndef PARAM_AUTOSAVE_MS
 #define PARAM_AUTOSAVE_MS   1500
@@ -223,6 +235,23 @@ int param_store_load(void)
     int i;
 
     if (p->magic != PS_MAGIC)   return -1;   /* 从没存过 */
+    if (p->version == 2u) {
+        typedef struct {
+            uint32 magic;
+            uint16 version, count;
+            float val[24];
+            uint16 crc, tail;
+        } old_record_t;
+        const old_record_t *old = (const old_record_t *)PS_PAGE_ADDR;
+        if (old->count != PS_N - 10 || old->count > 24) return -3;
+        if (old->tail != 0xA55Au) return -4;
+        if (old->crc != ps_crc16((const uint8 *)old, offsetof(old_record_t, crc))) return -5;
+        for (i = 0; i < old->count; ++i) ps_put(i, old->val[i]);
+        for (; i < PS_N; ++i) ps_put(i, s_def[i]);
+        s_dirty = 0;
+        s_loaded = 1;
+        return 0;
+    }
     if (p->version != PS_VERSION) return -2; /* 老版本记录，丢掉 */
     if (p->count != (uint16)PS_N || p->count > PS_MAX) return -3;
     if (p->tail != 0xA55Au)     return -4;

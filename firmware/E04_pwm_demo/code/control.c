@@ -99,7 +99,6 @@ control_output_t control_update(control_state_t *st,
             float u = p->steer_ki * st->err_i
                     + p->steer_kp * ep
                     + p->steer_kd * st->deriv;
-            if (in->lane_status == LANE_CIRCLE) u += in->circle_bias;
             st->steer_cmd = clampf(u, -p->steer_max, p->steer_max);
         } else {
             st->hold_cnt++;
@@ -164,12 +163,15 @@ control_output_t control_update(control_state_t *st,
     /* 速度变化率限制：不允许一拍之内从 0 跳到满，保护齿轮 */
     float max_delta = p->speed_slew * dt;
     speed = clampf(speed, st->speed_last - max_delta, st->speed_last + max_delta);
+    if (in->ring_cap > 0 && speed > in->ring_cap) speed = in->ring_cap;
     st->speed_last = speed;
 
     /* ================= 第 4 步：差速混控（代替舵机） ================= */
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
     float steer = st->steer_cmd;
+    if (in->circle_bias && in->valid)
+        steer = clampf(in->circle_bias, -p->steer_max, p->steer_max);
     float d = steer * p->diff_gain;
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);
@@ -188,4 +190,19 @@ control_output_t control_update(control_state_t *st,
     out.steer   = steer;
     out.speed   = speed;
     return out;
+}
+
+void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f)
+{
+    in->circle_bias = in->ring_cap = 0;
+    if (s->phase < R_TURN_IN || s->phase > R_EXIT) return;
+    in->ring_cap = ring_params.speed;
+    if (!in->valid || !f->tracked) return;
+    in->lane_status = LANE_CIRCLE;
+    if (s->phase == R_TURN_IN) in->circle_bias = s->side * ring_params.steer;
+    if (s->phase == R_LOOP) {
+        int x = s->side < 0 ? f->left : f->right;
+        if (x >= 0 && !f->straight)
+            in->cam_err = (float)(x - 94 - s->side * ring_params.offset_px);
+    }
 }

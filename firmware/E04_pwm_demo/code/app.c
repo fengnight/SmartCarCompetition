@@ -3,13 +3,25 @@
 #include "app.h"
 #include "camera.h"
 #include "control.h"
-extern volatile float circle_feedforward;
 #include "vision_port.h"
 #include "bsp_motor.h"
 #include "bsp_camera.h"
 #include "dbg.h"
 #include "key.h"
 #include "param_store.h"
+
+static ring_state_t ring;
+static volatile ring_frame_t published;
+static volatile control_input_t sample;
+static volatile int auto_mode, reset_control;
+static uint32 consumed, lost_ms;
+ring_state_t app_ring_snapshot(void)
+{
+    uint32 mask = interrupt_global_disable();
+    ring_state_t copy = ring;
+    interrupt_global_enable(mask);
+    return copy;
+}
 
 static control_state_t  s_ctrl;
 static volatile control_output_t s_out;   /* 控制输出：左右轮目标速度 */
@@ -92,6 +104,7 @@ void app_init(void)
 
 void app_set_enable(int enable)
 {
+    if (s_enabled != !!enable) reset_control = 1;
     s_enabled = enable ? 1 : 0;
     if (!s_enabled) {
         bsp_motor_stop();
@@ -107,10 +120,17 @@ void app_camera_task(void)
 
         uint32 t0 = TIM7->CNT;
         vision_process();                /* 视觉算法（不要动） */
-        s_vision_us = TIM7->CNT - t0;    /* 这一帧花了多少微秒 */
+        s_vision_us = (uint16)(TIM7->CNT - t0);    /* 这一帧花了多少微秒 */
 
+        uint32 mask = interrupt_global_disable();
+        published = ring_frame;
+        sample.cam_err = m7_0_data.cam_err;
+        sample.lane_status = m7_0_data.lane_status;
+        sample.lost = m7_0_data.lost_lane_flag != 0;
+        auto_mode = m7_0_data.RUN_MODE == RUN_MODE_AUTO;
         s_last_frame_ms = s_ms;
         s_frame_count++;
+        interrupt_global_enable(mask);
         dbg_on_frame();
     }
 }
@@ -130,22 +150,37 @@ void app_tick(void)
     uint32 age = s_ms - s_last_frame_ms;
 
     /* 1. 把视觉结果打包给控制器 */
-    control_input_t in;
-    in.cam_err     = m7_0_data.cam_err;
-    in.lane_status = (int)m7_0_data.lane_status;
-    in.lost        = (m7_0_data.lost_lane_flag != 0);
-    in.valid       = (s_frame_count > 0) && (age < CAMERA_TIMEOUT_MS) && (!in.lost);
-
-    /* 视觉是不是刚出了新的一帧：控制器的滤波/微分/丢线保持只在此时更新，
-     * 这样 5ms 的控制周期就不会把 20ms 的视觉帧反复差分放大成噪声。 */
-    in.circle_bias = circle_feedforward;
-    in.updated = (m7_0_data.cam_err_updated != 0);
-    if (in.updated) {
-        m7_0_data.cam_err_updated = 0;
+    control_input_t in = sample;
+    ring_frame_t frame = published;
+    in.updated = consumed != s_frame_count;
+    consumed = s_frame_count;
+    s_cam_ok = s_frame_count && age < CAMERA_TIMEOUT_MS;
+    in.valid = s_cam_ok && !in.lost;
+    int run = s_enabled && dbg_mode() == DBG_RUN;
+    if (reset_control || !run) {
+        control_init(&s_ctrl);
+        s_out = (control_output_t){0};
+        lost_ms = 0;
+        ring_tick(&ring, s_ms, 0, 0, &frame);
+        reset_control = 0;
     }
-
-    /* 2. 算控制量：输出左右轮目标速度（0~1） */
-    s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);
+    if (run) {
+        lost_ms = in.lost || !frame.tracked ? lost_ms + CONTROL_PERIOD_MS : 0;
+        if (lost_ms >= 300 || age >= CAMERA_LOST_STOP_MS) {
+            s_enabled = run = 0;
+            reset_control = 1;
+            s_out = (control_output_t){0};
+        }
+    }
+    if (!in.valid) frame.tracked = 0;
+    if (!frame.tracked) in.valid = 0;
+    ring_tick(&ring, s_ms, run && auto_mode, in.updated, &frame);
+    m7_0_data.circle_type = ring.side < 0 ? CIRCLE_TYPE_LEFT :
+                          ring.side > 0 ? CIRCLE_TYPE_RIGHT : CIRCLE_TYPE_NONE;
+    m7_0_data.turn_degree = ring.phase == R_TURN_IN ? ring.side * 30 : 0;
+    static const CircleStatus_t legacy[] = {CIRCLE_NONE, CIRCLE_SUSPECTED,
+        CIRCLE_TURN_IN, CIRCLE_WAIT_MID, CIRCLE_OUT, CIRCLE_COOLDOWN};
+    m7_0_data.circle_status = legacy[ring.phase];
 
     /* 3. 没使能就停 */
     if (!s_enabled) {
@@ -176,19 +211,18 @@ void app_tick(void)
             return;
     }
 
-    /* 5. 闭环模式：摄像头长时间没图就停车（安全保护） */
-    if (s_frame_count == 0 || age > CAMERA_LOST_STOP_MS) {
+    if (!s_cam_ok) {
         bsp_motor_stop();
         s_duty_l = s_duty_r = 0;
-        s_cam_ok = 0;
+        control_init(&s_ctrl);
+        s_out = (control_output_t){0};
         return;
     }
-    s_cam_ok = 1;
+    ring_apply(&in, &ring, &frame);
+    s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);
 
     /* 6. 左右轮速度 0~1 → PWM 0~10000，交给电机驱动 */
     s_duty_l = (int)(s_out.wheel_l * 10000.0f);
     s_duty_r = (int)(s_out.wheel_r * 10000.0f);
     bsp_motor_set(s_duty_l, s_duty_r);
 }
-
-int circle_drive_enabled(void) { return app_is_enabled() && dbg_mode() == DBG_RUN; }

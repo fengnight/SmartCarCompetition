@@ -1,4 +1,5 @@
 #include "camera.h"
+#include "../../firmware/E04_pwm_demo/code/ring_ctrl.h"
 
 /* 视觉算法是纯计算，优化等级对帧率影响很大。
  * 逐飞工程默认 -O0，这里单独把这个文件开到 -O2（GCC 支持）。
@@ -407,6 +408,11 @@ void get_center_line(uint8_t start_y, uint8_t dy, uint8_t* go_left, uint8_t* go_
             , last_l, last_r
             , last_center + circle_search_intension//加入巡线引导
             , HALF_SEARCH_WIDTH + fast_abs(circle_search_intension) * 2);
+        /* Record actual detections before center-line extrapolation. */
+        if (start_y - i <= TRACK_FAR_1) {
+            ring_frame.left = l_edge_x[i];
+            ring_frame.right = r_edge_x[i];
+        }
         if (l_edge_x[i] != -1 && r_edge_x[i] != -1)
         {
             tmp = (l_edge_x[i] + r_edge_x[i]) >> 1;//中点
@@ -1275,21 +1281,14 @@ int check_lost_lane(int n_point)
     if (m7_0_data.RUN_MODE == RUN_MODE_AUTO) break_cool_down_cnt--;
     if (break_cool_down_cnt < 0) { break_cool_down_cnt = 0; }
 
-    if (m7_0_data.lane_status == LANE_UNKNOWN || n_point == 0)
+    if (n_point == 0 || (m7_0_data.lane_status == LANE_UNKNOWN && !ring_mode))
     {
-#ifdef CIRCLE_OPEN_LOOP
-        if (m7_0_data.cmd_go_circle != CMD_NONE)//在环岛
-        {
-            lost_lane_flag = 0;
-            m7_0_data.lost_lane_flag = 0;
-        }
-#endif
         lost_lane_flag += 2;
         if (lost_lane_flag > 100) { lost_lane_flag = 100; }
         if (lost_lane_flag > 50)
         {
             m7_0_data.lost_lane_flag = 1;
-            if (m7_0_data.cmd_go_circle == CMD_NONE && m7_0_data.RUN_MODE == RUN_MODE_AUTO
+            if (m7_0_data.RUN_MODE == RUN_MODE_AUTO
                 && break_cool_down_cnt == 0 && n_break_area != 0)
             {
                 break_cool_down_cnt = 300;//冷却1.5s
@@ -1308,6 +1307,7 @@ int check_lost_lane(int n_point)
         return 1;
     }
     else {
+        m7_0_data.lost_lane_flag = 0;
         lost_lane_flag--;
         if (lost_lane_flag < 0) { lost_lane_flag = 0; }
     }
@@ -1353,11 +1353,6 @@ Search_intension_t circle_search_intension = SERACH_INTENSION_NORMOL;
  * @brief 图像处理函数,负责处理的逻辑
  */
 // 【每帧入口】从图像搜线、分类并计算预瞄误差，结果写入共享数据 m7_0_data。
-#include "../../firmware/E04_pwm_demo/code/circle_drive.h"
-static circle_progress_t circle_progress;
-volatile float circle_feedforward;
-extern int circle_drive_enabled(void);
-
 void image_process()
 {
     binary_clear();
@@ -1370,55 +1365,13 @@ void image_process()
     start_y = SEARCH_START_Y;
     int left_search = 1, right_search = 1;
 
-    if (m7_0_data.circle_status == CIRCLE_TURN_IN && m7_0_data.cmd_go_circle == CMD_WAITING)//正在打角阶段
-    {
-        if (m7_0_data.circle_type == CIRCLE_TYPE_LEFT)
-        {
-            last_start_x = MT9V03X_W / 2 - 30;
-            left_search = 1, right_search = 0;
-            circle_search_intension = SERACH_INTENSION_LEFT;
-        }
-        else if (m7_0_data.circle_type == CIRCLE_TYPE_RIGHT)
-        {
-            last_start_x = MT9V03X_W / 2 + 30;
-            left_search = 0, right_search = 1;
-            circle_search_intension = SERACH_INTENSION_RIGHT;
-        }
-    }
-    else if (m7_0_data.circle_status == CIRCLE_OUT)//在环岛中，寻找出口
-    {
-        if (m7_0_data.circle_type == CIRCLE_TYPE_LEFT)
-        {
-            last_start_x = fast_min(last_start_x + 12, MT9V03X_W / 2 + 30);//左环岛为了出环岛，从右边巡线
-            left_search = 1, right_search = 0;
-            circle_search_intension = SERACH_INTENSION_RIGHT;
-        }
-        else if (m7_0_data.circle_type == CIRCLE_TYPE_RIGHT)
-        {
-            last_start_x = fast_max(last_start_x - 12, MT9V03X_W / 2 - 30);
-            left_search = 0, right_search = 1;
-            circle_search_intension = SERACH_INTENSION_LEFT;
-        }
-    }
-    else if (m7_0_data.circle_status == CIRCLE_COOLDOWN)
-    {
-        //todo:考虑到可能环岛接直角，不能一味禁止某侧的巡线
-        if (m7_0_data.circle_type == CIRCLE_TYPE_LEFT)
-        {
-            if (m7_0_data.cmd_go_circle == CMD_EXECUTING)
-            {
-                last_start_x = fast_min(last_start_x + 12, MT9V03X_W / 2 + 30);
-            }
-            circle_search_intension = SERACH_INTENSION_RIGHT;
-        }
-        else if (m7_0_data.circle_type == CIRCLE_TYPE_RIGHT)
-        {
-            if (m7_0_data.cmd_go_circle == CMD_EXECUTING)
-            {
-                last_start_x = fast_max(last_start_x - 12, MT9V03X_W / 2 - 30);
-            }
-            circle_search_intension = SERACH_INTENSION_LEFT;
-        }
+    int mode = ring_mode;
+    ring_frame = (ring_frame_t){0};
+    ring_frame.left = ring_frame.right = -1;
+    if (mode) {
+        left_search = mode < 0;
+        right_search = mode > 0;
+        circle_search_intension = mode < 0 ? SERACH_INTENSION_LEFT : SERACH_INTENSION_RIGHT;
     }
 
     //1.获取起始点
@@ -1454,7 +1407,7 @@ void image_process()
     get_center_line(start_y, VERTICAL_DY, &_go_left, &_go_right);
     // 【Z 弯】纵向搜线中左右转向计数都大于 3 时记录 Z 弯。
     if (_go_left > 3 && _go_right > 3){m7_0_data.lane_status = LANE_Z_CURVE;}
-    float avr_err = (float)center_x_all_err / center_x_cnt;//>0说明中线往右偏，<0说明中线往左偏
+    float avr_err = center_x_cnt ? (float)center_x_all_err / center_x_cnt : 0.0f;//>0说明中线往右偏，<0说明中线往左偏
 
     //？.获取水平边界（如果有）
     if (center_end_row == start_y)//没搜到线
@@ -1494,84 +1447,10 @@ void image_process()
         r_center_len = get_right_turn_line(last_start_x, center_end_row, HORIZONTAL_DX, 0);
     }
 
-    //8.环岛检测
-    static int __circle_wait_cnt = 0;
-    static int circle_cool_down_cnt = 0;
-    circle_cool_down_cnt--;
-    circle_cool_down_cnt = fast_max(circle_cool_down_cnt, 0);
-    if (!circle_drive_enabled()) {
-        __circle_wait_cnt = 0;
-        m7_0_data.cmd_go_circle = CMD_NONE;
-        m7_0_data.circle_status = CIRCLE_NONE;
-        m7_0_data.circle_type = CIRCLE_TYPE_NONE;
-    }
-    else if (center_end_row < 31 && fast_abs(avr_err) < 2 && m7_0_data.circle_status == CIRCLE_NONE && circle_cool_down_cnt == 0)//CIRCLE_NONE时会从这里进入
-    {
-        possible_circle_type = circle_process(last_start_x);
-        m7_0_data.circle_type = CIRCLE_TYPE_NONE;
-        if (possible_circle_type != CIRCLE_TYPE_NONE)
-        {
-            __circle_wait_cnt = 2;
-            // 【环岛识别】初筛通过后标记疑似，后续逐帧确认方向并推进状态。
-            m7_0_data.circle_status = CIRCLE_SUSPECTED;
-        }
-    }
-    else if (m7_0_data.circle_status == CIRCLE_SUSPECTED)
-    {
-        tmp_circle_type = circle_process(last_start_x);
-        if (possible_circle_type == tmp_circle_type) {
-            __circle_wait_cnt += 2;
-        }
-        else { __circle_wait_cnt--; }//不再识别到了，可能是误判
-
-        if (__circle_wait_cnt < 1)//误判
-        {
-            m7_0_data.circle_status = CIRCLE_NONE;
-        }
-        if (__circle_wait_cnt > 3)//连续2帧或者怎么样------------------
-        {
-            __circle_wait_cnt = 0;
-            m7_0_data.circle_type = possible_circle_type;//这里就可以实锤了
-            m7_0_data.circle_status = CIRCLE_WAIT_MID;
-        }
-    }
-    else if (m7_0_data.circle_status == CIRCLE_WAIT_MID)
-    {
-        possible_circle_type = circle_process(last_start_x);
-        //这里垂直搜了，所以second里面就不搜了
-        if (possible_circle_type == CIRCLE_TYPE_NONE) __circle_wait_cnt++;
-        else { __circle_wait_cnt = 0; }
-        if (__circle_wait_cnt > circle_center_delay)/*circle_prosses_second(last_start_x, possible_circle_type) || */
-        {
-            m7_0_data.circle_status = CIRCLE_TURN_IN;
-            if (m7_0_data.circle_type == CIRCLE_TYPE_LEFT) { m7_0_data.turn_degree = -30; }
-            else if (m7_0_data.circle_type == CIRCLE_TYPE_RIGHT) { m7_0_data.turn_degree = 30; }
-            m7_0_data.cmd_go_circle = CMD_SET;
-        }
-    }
-    else if (m7_0_data.circle_status == CIRCLE_TURN_IN)
-    {
-        // 【环岛车端反馈】控制命令进入执行状态后，推进环岛状态。
-        if (m7_0_data.cmd_go_circle == CMD_EXECUTING)
-        {
-            m7_0_data.circle_status = CIRCLE_OUT;
-        }
-    }
-    else if (m7_0_data.circle_status == CIRCLE_OUT)
-    {
-        if (m7_0_data.cmd_go_circle == CMD_NONE)
-        {
-            circle_cool_down_cnt = 1 * 200;//冷却2s
-            m7_0_data.circle_status = CIRCLE_COOLDOWN;
-        }
-    }
-    else if (m7_0_data.circle_status == CIRCLE_COOLDOWN)
-    {
-        if (circle_cool_down_cnt == 0)
-        {
-            __circle_wait_cnt = 0;
-            m7_0_data.circle_status = CIRCLE_NONE;
-        }
+    /* Publish evidence only. Control owns confirmation and all timers. */
+    if (ring_params.en && center_x_cnt && center_end_row < 45 && fabsf(avr_err) < 6) {
+        CircleType_t t = circle_process(last_start_x);
+        ring_frame.evidence = t == CIRCLE_TYPE_LEFT ? -1 : t == CIRCLE_TYPE_RIGHT ? 1 : 0;
     }
 
     //9.获取目标点
@@ -1613,11 +1492,8 @@ void image_process()
     // 【输出更新】检查跟踪状态，随后置 cam_err_updated 通知读取方。
     //丢线处理
     (void)check_lost_lane(tracked_point);
-    circle_feedforward = circle_step(&circle_progress, tracked_point, center_end_row);
-    if (m7_0_data.circle_status == CIRCLE_WAIT_MID ||
-        m7_0_data.circle_status == CIRCLE_TURN_IN ||
-        m7_0_data.circle_status == CIRCLE_OUT) {
-        if (tracked_point > 0) m7_0_data.lane_status = LANE_CIRCLE;
-    }
+    ring_frame.tracked = tracked_point;
+    ring_frame.straight = tracked_point == 2 && center_end_row < 45 &&
+        m7_0_data.lane_status == LANE_LONG_STRAIGHT && fabsf(m7_0_data.cam_err) <= 10;
     m7_0_data.cam_err_updated = 1;
 }
