@@ -97,6 +97,19 @@
 #define SCREEN_ENABLE       1
 #define SCREEN_DIR          TFT180_PORTAIT
 
+/* ---------------- 蜂鸣器（环岛进 / 出提示音） ----------------
+ * 有源蜂鸣器（给电平就响）：默认接 C13，本工程没占用。
+ *   · 换线只改 BEEP_PIN；低电平响就把 BEEP_ACTIVE_HIGH 改 0。
+ *   · 无源蜂鸣器只会"哒"一声，那种要改用 PWM 方波驱动，把 BEEP_ENABLE 设 0。
+ *   · 没装蜂鸣器也设 0，整个模块变空操作，不占 Flash。
+ * 响的时长是"进环"和"出环"两档，靠听长短就能分辨：80ms（短）= 进环，180ms（长）= 出环。
+ */
+#define BEEP_ENABLE         1
+#define BEEP_PIN            C13
+#define BEEP_ACTIVE_HIGH    1
+#define BEEP_MS             80      /* 进环：响多久(ms) */
+#define BEEP_EXIT_MS        180     /* 出环：响多久(ms)，比进环长一点好分辨 */
+
 #define UI_REFRESH_MS       200     /* 状态行刷新周期(ms)，越小越流畅也越占CPU */
 #define UI_START_DELAY_MS   1000    /* 按启动后倒计时多久才真正给电(ms) */
 

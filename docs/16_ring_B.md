@@ -24,11 +24,24 @@ Flash 记录版本 **v4**（`PS_VERSION=4`，容量 40 项）：能读校验通�
 
 TELEM 保留原 56 字节前缀，增加 12 字节小端 BbbbII，依次为 ring_state、ring_side、ring_mode、ring_evid、ring_ms、ring_fault。左 -1，右 +1。ring_ms 是本相位耗时。上位机兼容旧帧。以 ring_state 为准，旧 circle 字段只用于兼容。
 
-## 构建与验证（本分支实测）
+## 提示音（蜂鸣器）
+
+进出环岛各响一下，不阻塞控制：`bsp_beep_start()` 只抬电平 + 记时长，`app_tick()` 每 5ms 倒计时关断。
+
+| 时机 | 相位跳变 | 时长 |
+|---|---|---|
+| 进环（开始打角） | → `R_TURN_IN` | `BEEP_MS` = 80 ms（短） |
+| 出环（恢复双侧搜线） | → `R_EXIT` | `BEEP_EXIT_MS` = 180 ms（长） |
+
+- 按“相位前后对比”触发，不是“当前相位等于”，否则整个入环期间会每 5ms 重响一次。
+- 有源蜂鸣器接 **C13**（本工程原本空着）；极性/引脚/时长都在 `config.h` 的 `BEEP_*`。
+- 没装蜂鸣器把 `BEEP_ENABLE` 设 0，模块编成空操作，不占 Flash。
+
+## 构建与验证（本分支实测）## 构建与验证（本分支实测）
 
 | 项目 | 结果 |
 |---|---|
-| 固件编译 | 99 个源文件，**0 warning / 0 error**，FLASH 130,236 B（49.7%）、RAM 42,432 B（65.8%） |
+| 固件编译 | 99 个源文件，**0 warning / 0 error**，FLASH 130,236 B（49.7%）、RAM 42,432 B（65.8%）；加蜂鸣器后 130,444 B / 42,436 B |
 | 烧录文件 | `firmware/build_output/E04_pwm_demo.hex`（本分支重新生成） |
 | `tests/circle.cmd` | 通过：环岛状态机（左右方向、计时回绕、持续误触发、反向证据、断帧、缺出口、总超时、禁用）+ 直角弯单测 + 63 帧 LUT 回放 |
 | 63 帧回放 | 处理 63 帧（失败 0），平均 \|cam_err\| 34.33 px，CSV 含 `corner_angle_rad` / `corner_phase` |

@@ -9,6 +9,7 @@
 #include "dbg.h"
 #include "key.h"
 #include "param_store.h"
+#include "bsp_beep.h"
 
 #include "corner.h"
 static corner_state_t corner;
@@ -81,6 +82,7 @@ void app_init(void)
     app_timer7_init();
 
     bsp_motor_init();                    /* E9/E14 PWM + E11/E13 方向（右轮取反） */
+    bsp_beep_init();                     /* 蜂鸣器：进/出环岛时响一下（非阻塞） */
     key_SN74_init();                     /* 7 键按键板：D8/B12/B14 上拉输入 */
 
     uint8 cam_ret = bsp_camera_init();
@@ -151,6 +153,7 @@ void app_tick(void)
         }
     }
     s_ms += CONTROL_PERIOD_MS;
+    bsp_beep_tick();                     /* 到点关断，任何分支都会执行，不会被下面的 return 跳过 */
     uint32 age = s_ms - s_last_frame_ms;
 
     /* 1. 把视觉结果打包给控制器 */
@@ -181,7 +184,16 @@ void app_tick(void)
     if (!s_cam_ok) corner = (corner_state_t){0};
     if (!in.valid) frame.tracked = 0;
     if (!frame.tracked) in.valid = 0;
-    ring_tick(&ring, s_ms, run && auto_mode, in.updated, &frame);
+    {
+        ring_phase_t before = ring.phase;
+        ring_tick(&ring, s_ms, run && auto_mode, in.updated, &frame);
+        /* 只在相位真正跳变时响：进环 = 进入 TURN_IN，出环 = 进入 EXIT。
+         * 用"前后对比"而不是"当前相位等于"，否则整个入环期间每 5ms 都要重触发。 */
+        if (ring.phase != before) {
+            if (ring.phase == R_TURN_IN)     bsp_beep_start(BEEP_MS);
+            else if (ring.phase == R_EXIT)   bsp_beep_start(BEEP_EXIT_MS);
+        }
+    }
     m7_0_data.circle_type = ring.side < 0 ? CIRCLE_TYPE_LEFT :
                           ring.side > 0 ? CIRCLE_TYPE_RIGHT : CIRCLE_TYPE_NONE;
     m7_0_data.turn_degree = ring.phase == R_TURN_IN ? ring.side * 30 : 0;
