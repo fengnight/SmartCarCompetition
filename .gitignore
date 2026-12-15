@@ -1,0 +1,19 @@
+# ---- 构建中间产物（可重新生成，不入库）----
+firmware/E04_pwm_demo/mrs/obj/
+firmware/motor_pin_test/mrs/obj/
+firmware/motor_pin_test/build/
+simulation/build/
+.mrs/
+__pycache__/
+*.pyc
+*.o
+*.obj
+*.d
+*.lst
+
+# ---- 系统/编辑器临时文件 ----
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
