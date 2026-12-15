@@ -17,3 +17,6 @@ desktop.ini
 .DS_Store
 .vscode/
 .idea/
+
+/tests/build/
+/tools/_bt_selftest.png

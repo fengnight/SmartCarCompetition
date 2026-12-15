@@ -44,6 +44,7 @@
 
 /* ---------------- 控制周期与安全 ---------------- */
 #define CONTROL_PERIOD_MS    5      /* 控制中断周期(ms) */
+#define LANE_LOST_STOP_MS    300    /* 持续丢线停车；恢复需重新启动 */
 #define CAMERA_TIMEOUT_MS    150    /* 多久没新图就认为摄像头超时 */
 #define CAMERA_LOST_STOP_MS  500    /* 超时多久直接停车 */
 #define START_DELAY_MS       3000   /* 上电延时启动（安全） */

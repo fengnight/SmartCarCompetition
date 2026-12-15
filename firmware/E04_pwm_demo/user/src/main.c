@@ -38,16 +38,16 @@ int main(void)
         int k;
         for (k = 0; k < 3; k++) {
             printf("HW TEST L wheel\r\n");
-            bsp_motor_set(2500, 0);   system_delay_ms(1500);
-            bsp_motor_stop();         system_delay_ms(500);
+            dbg_set_mode(DBG_TEST_LEFT);   system_delay_ms(1500);
+            dbg_set_mode(DBG_STOP);         system_delay_ms(500);
 
             printf("HW TEST R wheel\r\n");
-            bsp_motor_set(0, 2500);   system_delay_ms(1500);
-            bsp_motor_stop();         system_delay_ms(500);
+            dbg_set_mode(DBG_TEST_RIGHT);   system_delay_ms(1500);
+            dbg_set_mode(DBG_STOP);         system_delay_ms(500);
 
             printf("HW TEST both\r\n");
-            bsp_motor_set(2500, 2500);system_delay_ms(1500);
-            bsp_motor_stop();         system_delay_ms(1000);
+            dbg_set_mode(DBG_TEST_BOTH);system_delay_ms(1500);
+            dbg_set_mode(DBG_STOP);         system_delay_ms(1000);
         }
     }
 #endif

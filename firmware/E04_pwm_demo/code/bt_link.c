@@ -77,6 +77,10 @@ static int    s_img_active = 0;
 static int    s_head_sent = 0;
 static int    s_img_w = 0;
 static int    s_img_h = 0;
+static uint8 s_edge_snapshot[BT_EDGE_LEN];
+static uint8 s_vision_snapshot[BT_VISION_LEN];
+static int s_edges_sent = 0;
+static void bt_capture_overlay(void);
 static int    s_img_step = 1;           /* 采样步长 */
 
 /* ------------------------------------------------------------------ */
@@ -220,11 +224,7 @@ static uint16 bt_build_telem(uint8 *b)
 /* ------------------------------------------------------------------ */
 static uint8 bt_img_sample(int x, int y)
 {
-#if BT_IMG_SRC_IPM
-    return ipm_pixel(y, x);                 /* 逆透视：算法真正采样到的像素 */
-#else
-    return mt9v03x_image[y][x];             /* 原始摄像头 */
-#endif
+    return s_src ? ipm_pixel(y, x) : mt9v03x_image[y][x];
 }
 
 /* (x,y) 是输出坐标；半分辨率时取 2x2 最暗值，细线不会漏 */
@@ -260,7 +260,7 @@ static void bt_build_view(void)
                 run++;
             } else {
                 if (q >= 0) {
-                    if (n >= BT_IMG_BUF) goto done;
+                    if (n >= BT_IMG_BUF) goto overflow;
                     out[n++] = (uint8)((q << 4) | (run - 1));
                 }
                 q = qq;
@@ -268,9 +268,13 @@ static void bt_build_view(void)
             }
         }
     }
-    if (q >= 0 && n < BT_IMG_BUF) out[n++] = (uint8)((q << 4) | (run - 1));
+    if (q >= 0) {
+        if (n >= BT_IMG_BUF) goto overflow;
+        out[n++] = (uint8)((q << 4) | (run - 1));
+    }
+    bt_capture_overlay();
+    s_edges_sent = 0;
 
-done:
     s_img_start_ms = app_get_ms();
     s_img_w = w;
     s_img_h = h;
@@ -279,6 +283,12 @@ done:
     s_img_next = 0;
     s_head_sent = 0;
     s_img_active = 1;
+    return;
+overflow:
+    /* Never advertise a truncated RLE frame as a complete image. */
+    s_img_active = 0;
+    s_dropped++;
+    s_last_view_ms = app_get_ms();
 }
 
 static int bt_send_view_head(void)
@@ -332,7 +342,8 @@ static int bt_send_edges(void)
         uint8 v = (center_x[i] < 0 || center_x[i] > 254) ? 255u : (uint8)center_x[i];
         o = put_u8(body, o, v);
     }
-    return bt_enqueue(BT_T_EDGE, body, o);
+    memcpy(s_edge_snapshot, body, o);
+    return 1;
 }
 
 static int bt_send_vision(void)
@@ -346,12 +357,19 @@ static int bt_send_vision(void)
     }
     o = put_u8(body, o, (uint8)((start_y < 0 || start_y > 255) ? 255 : start_y));
     o = put_u8(body, o, (uint8)m7_0_data.circle_type);
-    return bt_enqueue(BT_T_VISION, body, o);
+    memcpy(s_vision_snapshot, body, o);
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
 /* 对外接口                                                            */
 /* ------------------------------------------------------------------ */
+static void bt_capture_overlay(void)
+{
+    (void)bt_send_edges();
+    (void)bt_send_vision();
+}
+
 void bt_link_baud_init(void)
 {
 #if (BT_UART_BAUD != 115200)
@@ -426,6 +444,7 @@ int bt_link_command(uint8 ch)
             return 1;
 
         case 's':
+            s_img_active = 0;
             s_src = !s_src;
             bt_link_flush();
             printf("[BT] image source = %s\r\n", s_src ? "IPM (bird view)" : "RAW (camera)");
@@ -508,8 +527,11 @@ void bt_link_task(void)
             return;
         }
         /* 图像 + 边线 + 视觉结果，三个发完这一帧才算结束 */
-        if (bt_send_edges()) {
-            (void)bt_send_vision();
+        if (!s_edges_sent) {
+            if (!bt_enqueue(BT_T_EDGE, s_edge_snapshot, BT_EDGE_LEN)) return;
+            s_edges_sent = 1;
+        }
+        if (bt_enqueue(BT_T_VISION, s_vision_snapshot, BT_VISION_LEN)) {
             s_img_active = 0;
             s_fid++;
             s_last_view_ms = t;

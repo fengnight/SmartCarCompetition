@@ -17,6 +17,9 @@ static volatile uint32 s_last_frame_ms = 0;
 static volatile uint32 s_frame_count = 0;
 static volatile int    s_enabled = 0;
 static volatile int    s_cam_ok = 1;
+static uint32 s_lost_ms = 0;
+static volatile int s_reset_requested = 1;
+static volatile control_input_t s_vision_input;
 
 static volatile int    s_duty_l = 0;
 static volatile int    s_duty_r = 0;
@@ -89,11 +92,14 @@ void app_init(void)
 
 void app_set_enable(int enable)
 {
+    uint32 mask = interrupt_global_disable();
+    s_reset_requested = 1;
     s_enabled = enable ? 1 : 0;
     if (!s_enabled) {
         bsp_motor_stop();
         s_duty_l = s_duty_r = 0;
     }
+    interrupt_global_enable(mask);
 }
 
 /* 主循环：摄像头采完一帧就处理一帧 */
@@ -104,10 +110,16 @@ void app_camera_task(void)
 
         uint32 t0 = TIM7->CNT;
         vision_process();                /* 视觉算法（不要动） */
-        s_vision_us = TIM7->CNT - t0;    /* 这一帧花了多少微秒 */
+        s_vision_us = (uint16)(TIM7->CNT - t0);    /* 这一帧花了多少微秒 */
 
+        /* Publish a complete frame result; ISR never reads half-updated vision globals. */
+        uint32 mask = interrupt_global_disable();
+        s_vision_input.cam_err = m7_0_data.cam_err;
+        s_vision_input.lane_status = (int)m7_0_data.lane_status;
+        s_vision_input.lost = (m7_0_data.lost_lane_flag != 0);
         s_last_frame_ms = s_ms;
         s_frame_count++;
+        interrupt_global_enable(mask);
         dbg_on_frame();
     }
 }
@@ -128,15 +140,15 @@ void app_tick(void)
 
     /* 1. 把视觉结果打包给控制器 */
     control_input_t in;
-    in.cam_err     = m7_0_data.cam_err;
-    in.lane_status = (int)m7_0_data.lane_status;
-    in.lost        = (m7_0_data.lost_lane_flag != 0);
-    in.valid       = (s_frame_count > 0) && (age < CAMERA_TIMEOUT_MS) && (!in.lost);
-
-    m7_0_data.cam_err_updated = 0;
-
-    /* 2. 算控制量：输出左右轮目标速度（0~1） */
-    s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);
+    in = s_vision_input;
+    in.valid = (s_frame_count > 0) && (age < CAMERA_TIMEOUT_MS) && (!in.lost);
+    s_cam_ok = (s_frame_count > 0 && age < CAMERA_TIMEOUT_MS);
+    if (s_reset_requested || !s_enabled || dbg_mode() != DBG_RUN) {
+        control_init(&s_ctrl);
+        s_out.steer = s_out.speed = s_out.wheel_l = s_out.wheel_r = 0.0f;
+        s_lost_ms = 0;
+        s_reset_requested = 0;
+    }
 
     /* 3. 没使能就停 */
     if (!s_enabled) {
@@ -168,13 +180,21 @@ void app_tick(void)
     }
 
     /* 5. 闭环模式：摄像头长时间没图就停车（安全保护） */
-    if (s_frame_count == 0 || age > CAMERA_LOST_STOP_MS) {
+    if (in.lost) {
+        if (s_lost_ms < LANE_LOST_STOP_MS) s_lost_ms += CONTROL_PERIOD_MS;
+    } else s_lost_ms = 0;
+    if (s_frame_count == 0 || age >= CAMERA_LOST_STOP_MS || s_lost_ms >= LANE_LOST_STOP_MS) {
+        /* Latch stop: a fresh image alone must not restart the car. */
+        s_enabled = 0;
+        s_reset_requested = 1;
+        control_init(&s_ctrl);
+        s_out.steer = s_out.speed = s_out.wheel_l = s_out.wheel_r = 0.0f;
         bsp_motor_stop();
         s_duty_l = s_duty_r = 0;
-        s_cam_ok = 0;
+        s_cam_ok = (s_frame_count > 0 && age < CAMERA_TIMEOUT_MS);
         return;
     }
-    s_cam_ok = 1;
+    s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);
 
     /* 6. 左右轮速度 0~1 → PWM 0~10000，交给电机驱动 */
     s_duty_l = (int)(s_out.wheel_l * 10000.0f);
