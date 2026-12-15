@@ -8,6 +8,7 @@
 #include "bsp_camera.h"
 #include "dbg.h"
 #include "key.h"
+#include "param_store.h"
 
 static control_state_t  s_ctrl;
 static volatile control_output_t s_out;   /* 控制输出：左右轮目标速度 */
@@ -74,6 +75,7 @@ void app_init(void)
 
     vision_init();                       /* 视觉初始化（不要动视觉） */
     control_init(&s_ctrl);
+    param_store_init();                  /* 从 Flash 读回上次调好的参数（在视觉/控制初始化之后） */
 
     s_ms = 0;
     s_last_frame_ms = 0;
@@ -133,7 +135,12 @@ void app_tick(void)
     in.lost        = (m7_0_data.lost_lane_flag != 0);
     in.valid       = (s_frame_count > 0) && (age < CAMERA_TIMEOUT_MS) && (!in.lost);
 
-    m7_0_data.cam_err_updated = 0;
+    /* 视觉是不是刚出了新的一帧：控制器的滤波/微分/丢线保持只在此时更新，
+     * 这样 5ms 的控制周期就不会把 20ms 的视觉帧反复差分放大成噪声。 */
+    in.updated = (m7_0_data.cam_err_updated != 0);
+    if (in.updated) {
+        m7_0_data.cam_err_updated = 0;
+    }
 
     /* 2. 算控制量：输出左右轮目标速度（0~1） */
     s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);

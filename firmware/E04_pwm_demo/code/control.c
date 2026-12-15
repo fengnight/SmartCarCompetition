@@ -3,32 +3,44 @@
 #include <math.h>
 
 /* ============================================================
- * 默认参数（新手只动前面几个：steer_kp / steer_ki / steer_kd / base_speed / speed_turn）
+ * 默认参数（新手只动前面几个：steer_kp / steer_kd / base_speed / speed_turn）
+ * ------------------------------------------------------------
+ * ★ 这一版是实车调出来的起点，关键改动：
+ *     steer_kd 从 0.0012 降到 0.0004 —— 因为微分现在按“帧”算（px/s），
+ *     旧值配上每 5ms 的差分，线位置跳 6 像素就单独打满舵，车必然乱甩。
  * ============================================================ */
 control_params_t g_control_params = {
-    .steer_kp      = 0.0200f,   /* 误差 50px → 转向 1.0（会饱和，属正常） */    .steer_ki      = 0.0000f,   /* 积分默认关：0 时和以前的纯 PD 完全一样 */
-    .steer_kd      = 0.0012f,
-    .err_lpf       = 0.60f,
-    .err_limit     = 90.0f,
+    .steer_kp      = 0.0100f,   /* 误差 85px → 转向 0.85（正好用满，不提前饱和） */
+    .steer_ki      = 0.0000f,   /* 积分默认关；直道上总是固定偏一边再开 */
+    .steer_kd      = 0.0004f,   /* 阻尼：误差 800px/s 时贡献 0.32（d_limit 封顶） */
+    .err_lpf       = 0.5500f,   /* 每帧吸收 55%，约 3 帧(60ms)跟上新误差 */
+    .err_limit     = 80.0f,     /* 视觉离群值（实测有 ±400）先夹住 */
     .steer_max     = 0.85f,
+    .err_dead      = 2.0f,      /* 直道上 ±2px 以内不转向，压住小幅抖 */
+    .d_limit       = 800.0f,    /* 微分项封顶：kd*d_limit = 0.32 */
 
-    .lost_hold     = 0.70f,
+    .lost_hold     = 0.9700f,   /* 丢线每帧只衰减 3%：0.6 秒后还有一半，弯里继续往里转 */
 
     .diff_gain     = 0.85f,     /* 实车和仿真用同一个值 */
 
-    .base_speed     = 0.62f,
-    .speed_turn     = 0.38f,
-    .speed_short    = 0.30f,
-    .speed_err_gain = 0.25f,
-    .min_speed      = 0.30f,
-    .speed_slew     = 1.60f,
+    .base_speed     = 0.5500f,
+    .speed_turn     = 0.3600f,
+    .speed_short    = 0.3000f,
+    .speed_err_gain = 0.3000f,  /* 偏差大就更慢：|err|=100px 时减 0.30 */
+    .min_speed      = 0.2800f,
+    .speed_slew     = 2.0000f,
 };
 
 void control_init(control_state_t *st)
 {
     st->err_f      = 0.0f;
-    st->last_err   = 0.0f;    st->err_i      = 0.0f;
+    st->last_err   = 0.0f;
+    st->deriv      = 0.0f;
+    st->err_i      = 0.0f;
+    st->steer_cmd  = 0.0f;
     st->steer_last = 0.0f;
+    st->frame_dt   = 0.0f;
+    st->hold_cnt   = 0;
     st->speed_last = 0.0f;
 }
 
@@ -39,7 +51,11 @@ static float clampf(float v, float lo, float hi)
     return v;
 }
 
-/* 主函数：每 5ms 调一次（dt 单位：秒） */
+/* 主函数：每 5ms 调一次（dt 单位：秒）
+ *
+ * 每 5ms 都会算一遍速度差速，但“转向量”只在视觉出新帧时更新
+ * （in->updated == 1），两帧之间保持上一帧的转向量。
+ * 这样控制周期和视觉帧率就不再打架。 */
 control_output_t control_update(control_state_t *st,
                                 const control_params_t *p,
                                 const control_input_t *in,
@@ -48,28 +64,66 @@ control_output_t control_update(control_state_t *st,
     control_output_t out;
     if (dt <= 0.0f) dt = 0.005f;
 
-    /* ================= 第 1 步：误差处理 ================= */
-    /* 先限幅：一帧最多按 err_limit 像素算，避免偶尔看错就把方向打死 */
-    float err = clampf(in->cam_err, -p->err_limit, p->err_limit);
+    /* 累计距离上一帧过了多久，给微分换算 px/s 用 */
+    st->frame_dt += dt;
+    if (st->frame_dt > 0.2f) st->frame_dt = 0.2f;   /* 掉帧太久，别让微分爆掉 */
 
-    /* 一阶低通：err_f 慢慢跟向 err，画面抖动不会立刻传到轮子上。
-     * err_lpf=1 表示完全不滤波；=0.6 表示每拍吸收 60% 的新值 */
-    if (in->valid && !in->lost) {
-        st->err_f += p->err_lpf * (err - st->err_f);
+    /* ================= 第 1 步：新的一帧到了才更新转向 ================= */
+    if (in->updated) {
+        float dtf = st->frame_dt;
+        if (dtf < 0.005f) dtf = 0.005f;
+        st->frame_dt = 0.0f;
+
+        /* 丢线、无效帧、路段判不出来（LANE_UNKNOWN），都当成“这一帧看不见线”。
+         * 注意 LANE_UNKNOWN 很关键：视觉在跟丢目标点时会把 cam_err 每帧乘 0.6
+         * 往 0 衰减，如果照单全收，车就会在弯里自己回正 —— 直角弯冲出去就是这么来的。 */
+        int blind = in->lost || (!in->valid) || (in->lane_status == LANE_UNKNOWN);
+
+        if (!blind) {
+            /* 先限幅：一帧最多按 err_limit 像素算，避免偶尔看错就把方向打死 */
+            float err = clampf(in->cam_err, -p->err_limit, p->err_limit);
+
+            /* 一阶低通（按帧）：err_lpf=0.55 表示每帧吸收 55% 的新值 */
+            st->err_f += p->err_lpf * (err - st->err_f);
+
+            /* 微分按“实测帧间隔”算，单位 px/s，再限幅，
+             * 这样它反映的是“线在快速跑掉”，而不是图像噪声 */
+            float d = (st->err_f - st->last_err) / dtf;
+            st->deriv    = clampf(d, -p->d_limit, p->d_limit);
+            st->last_err = st->err_f;
+            st->hold_cnt = 0;
+
+            /* 死区只削 P 项，微分照旧用来阻尼（不然过零点会来回点头） */
+            float ep = (fabsf(st->err_f) < p->err_dead) ? 0.0f : st->err_f;
+
+            float u = p->steer_ki * st->err_i
+                    + p->steer_kp * ep
+                    + p->steer_kd * st->deriv;
+            st->steer_cmd = clampf(u, -p->steer_max, p->steer_max);
+        } else {
+            st->hold_cnt++;
+            st->deriv = 0.0f;
+
+            /* 看不见线：保留上一次的转向，每帧只衰减一点点。
+             * lost_hold=0.97 → 0.6 秒后还剩一半，弯里能继续往里转；
+             * 丢超过约 0.8 秒（40 帧）就认为真丢了，加快回正，避免原地转圈。 */
+            float decay = p->lost_hold;
+            if (st->hold_cnt > 40) decay = 0.85f;
+            st->steer_cmd = clampf(st->steer_last * decay,
+                                   -p->steer_max, p->steer_max);
+
+            /* 误差也跟着慢慢泄放，出弯重新看到线时不会猛跳一下 */
+            st->err_f   *= 0.90f;
+            st->last_err = st->err_f;
+        }
+
+        st->steer_last = st->steer_cmd;
     }
-    /* 丢线/无效时不更新 err_f，保留上一次的值 */
 
-    /* ================= 第 2 步：PD 转向 ================= */
-    /* P：误差越大，转得越多
-     * D：误差变化越快，越要提前往回压，防止左右画龙 */
-    float deriv = (st->err_f - st->last_err) / dt;
-    st->last_err = st->err_f;
-
-    /* I：把误差累加起来，专治直道上"总是偏一点点"的稳态偏差。
-     * ki=0 时这一项完全不参与，和以前纯 PD 的行为一模一样。 */
+    /* ================= 第 2 步：积分（每 5ms 一拍，默认关） ================= */
     if (in->valid && !in->lost) {
-        st->err_i += st->err_f * dt;
         if (p->steer_ki > 1e-7f) {
+            st->err_i += st->err_f * dt;
             /* 抗饱和：积分项单独也不能超过转向上限，否则回正会拖很久 */
             float i_max = p->steer_max / p->steer_ki;
             st->err_i = clampf(st->err_i, -i_max, i_max);
@@ -77,40 +131,29 @@ control_output_t control_update(control_state_t *st,
             st->err_i = 0.0f;
         }
     } else {
-        st->err_i *= 0.99f;      /* 丢线/无效帧不累加，慢慢泄放 */
+        st->err_i *= 0.995f;      /* 丢线/无效帧不累加，慢慢泄放 */
     }
-
-    float steer = p->steer_ki * st->err_i
-                + p->steer_kp * st->err_f
-                + p->steer_kd * deriv;
-    steer = clampf(steer, -p->steer_max, p->steer_max);
-
-    /* 丢线：不要立刻回正（会甩出去），而是保留上一步转向的一部分；
-     * 无效帧同理，慢慢衰减 */
-    if (in->lost) {
-        steer = st->steer_last * p->lost_hold;
-    } else if (!in->valid) {
-        steer = st->steer_last * 0.92f;
-    }
-    st->steer_last = steer;
 
     /* ================= 第 3 步：速度决策 ================= */
     float speed;
-    switch (in->lane_status) {
-        case LANE_LEFT_TURN:
-        case LANE_RIGHT_TURN:
-        case LANE_Z_CURVE:
-        case LANE_CIRCLE:
-            speed = p->speed_turn;      /* 弯道慢 */
-            break;
-        case LANE_SHORT:
-        case LANE_LOST:
-        case LANE_UNKNOWN:
-            speed = p->speed_short;     /* 看不清时更慢 */
-            break;
-        default:
-            speed = p->base_speed;      /* 直道最快 */
-            break;
+    if (in->lost || (!in->valid) || (in->lane_status == LANE_UNKNOWN)) {
+        speed = p->speed_short;     /* 看不见线：慢一点，给自己留反应时间 */
+    } else {
+        switch (in->lane_status) {
+            case LANE_LEFT_TURN:
+            case LANE_RIGHT_TURN:
+            case LANE_Z_CURVE:
+            case LANE_CIRCLE:
+                speed = p->speed_turn;  /* 弯道慢 */
+                break;
+            case LANE_SHORT:
+            case LANE_LOST:
+                speed = p->speed_short;
+                break;
+            default:
+                speed = p->base_speed;  /* 直道最快 */
+                break;
+        }
     }
 
     /* 误差越大越慢（入弯前提前减速） */
@@ -125,6 +168,7 @@ control_output_t control_update(control_state_t *st,
     /* ================= 第 4 步：差速混控（代替舵机） ================= */
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
+    float steer = st->steer_cmd;
     float d = steer * p->diff_gain;
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);

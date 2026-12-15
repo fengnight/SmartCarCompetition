@@ -77,6 +77,10 @@ python tools/plot_csv.py simulation/track.csv track.svg
 | 电机引脚、方向、控制周期、安全 | firmware/E04_pwm_demo/code/config.h |
 | 视觉阈值（黑白、差比和） | firmware/E04_pwm_demo/code/params.c |
 
+> **现在不用改代码也能调了**：车上屏幕按键、电脑上位机滑条、蓝牙串口命令都能改参数，
+> 调完自动存进车上 Flash，**断电不丢**，下次上电自动读回来。
+> 21 个参数一张表，见 `docs/11_在线调参与自动保存.md`。
+
 具体怎么调、调大调小会怎样，看 `docs/03_参数调节手册.md`。
 
 ---

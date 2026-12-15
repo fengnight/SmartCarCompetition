@@ -6,6 +6,7 @@
 #include "screen.h"
 #include "control.h"
 #include "common_var.h"
+#include "param_store.h"
 
 /* ============================================================
  * ui.c —— 开局启停 + 现场调参
@@ -22,24 +23,10 @@
  *
  * 按键（松手触发）：M 启停  U/D 选参数  L/R 小步  A/B 大步
  * ============================================================ */
-#define N_PARAM     (sizeof(s_par) / sizeof(s_par[0]))
-
-typedef struct {
-    const char *name;       /* 屏幕上叫啥 */
-    float      *val;        /* 改的是哪个参数 */
-    float       lo, hi;     /* L/R 与 A/B 的步长 */
-    float       min, max;   /* 上下限 */
-    uint8       dot;        /* 显示几位小数 */
-} ui_par_t;
-
-static ui_par_t s_par[] = {
-    { "KP", &g_control_params.steer_kp,    0.0010f, 0.0050f, 0.0f, 0.1000f, 4 },
-    { "KI", &g_control_params.steer_ki,    0.0002f, 0.0010f, 0.0f, 0.0200f, 4 },
-    { "KD", &g_control_params.steer_kd,    0.0001f, 0.0005f, 0.0f, 0.0100f, 4 },
-    { "T",  &g_control_params.base_speed,  0.0500f, 0.1000f, 0.1f, 1.0000f, 2 },
-    { "DF", &g_control_params.diff_gain,   0.0500f, 0.2000f, 0.1f, 1.5000f, 2 },
-    { "SM", &g_control_params.steer_max,   0.0500f, 0.2000f, 0.2f, 1.0000f, 2 },
-};
+/* 参数表统一放在 param_store.c：屏幕、蓝牙、Flash 用的是同一份。
+ * 所以屏幕上调的、上位机调的、存进 Flash 的都是同一组值；
+ * 加一个可调参数只要去 param_store.c 的表里加一行，这里自动就能调到。 */
+#define N_PARAM     (param_store_count())
 
 static uint8  s_sel;              /* 选中的参数 */
 static uint8  s_dirty = 1;        /* 1 = 参数区要重画 */
@@ -49,16 +36,16 @@ static char   s_txt[20];
 
 static void ui_adjust(float d)
 {
-    ui_par_t *p = &s_par[s_sel];
-    float v = *p->val + d;
+    const param_desc_t *p = param_store_at(s_sel);
+    int r;
 
-    if (v < p->min) v = p->min;
-    if (v > p->max) v = p->max;
-    if (v == *p->val) return;
+    if (!p) return;
+    r = param_store_set(s_sel, param_store_value(s_sel) + d);
+    if (r <= 0) return;                 /* 0 = 已经在上下限，没变化 */
 
-    *p->val = v;
     s_dirty = 1;
-    printf("[UI] %s = %.*f\r\n", p->name, (int)p->dot, (double)v);
+    printf("[UI] %s = %.*f\r\n",
+           p->name, (int)p->dot, (double)param_store_value(s_sel));
 }
 
 static void ui_stop(void)
@@ -89,10 +76,10 @@ static void ui_key(uint8_t k)
         break;
     case KEY_U: s_sel = (uint8)((s_sel + N_PARAM - 1) % N_PARAM); s_dirty = 1; break;
     case KEY_D: s_sel = (uint8)((s_sel + 1) % N_PARAM);           s_dirty = 1; break;
-    case KEY_L: ui_adjust(-s_par[s_sel].lo); break;
-    case KEY_R: ui_adjust(+s_par[s_sel].lo); break;
-    case KEY_A: ui_adjust(-s_par[s_sel].hi); break;
-    case KEY_B: ui_adjust(+s_par[s_sel].hi); break;
+    case KEY_L: ui_adjust(-param_store_at(s_sel)->step_lo); break;
+    case KEY_R: ui_adjust(+param_store_at(s_sel)->step_lo); break;
+    case KEY_A: ui_adjust(-param_store_at(s_sel)->step_hi); break;
+    case KEY_B: ui_adjust(+param_store_at(s_sel)->step_hi); break;
     default: break;
     }
 }
@@ -123,7 +110,8 @@ static void ui_status(void)
              (double)app_get_speed(), app_get_duty_l() / 100, app_get_duty_r() / 100);
     screen_line(2, s_txt);
 
-    screen_line(3, "M:GO UD LR AB");
+    /* 末尾 * 表示“有改动还没存进 Flash”，停稳后会自己消失 */
+    screen_line(3, param_store_dirty() ? "M GO UDLR AB  *" : "M GO UDLR AB   ");
 }
 
 /* 参数区：屏高减 4 行，光标走出去就跟着滚 */
@@ -137,11 +125,13 @@ static void ui_params(void)
 
     for (i = 0; i < vis; i++) {
         uint16 idx = (uint16)(first + i);
-        ui_par_t *p = &s_par[idx];
+        const param_desc_t *p = param_store_at(idx);
 
-        /* >KP 0.0200 = 10 字符 */
+        /* >kp 0.0200 = 10 字符 */
+        if (!p) break;
         snprintf(s_txt, sizeof(s_txt), "%c%-2s %.*f",
-                 (idx == s_sel) ? '>' : ' ', p->name, (int)p->dot, (double)*p->val);
+                 (idx == s_sel) ? '>' : ' ', p->name, (int)p->dot,
+                 (double)param_store_value(idx));
         screen_line((uint16)(4 + i), s_txt);
     }
 }

@@ -1,0 +1,487 @@
+#include "zf_common_headfile.h"
+#include "config.h"
+#include "app.h"
+#include "control.h"
+#include "camera.h"
+#include "bt_link.h"
+#include "param_store.h"
+#include <string.h>
+#include <stddef.h>
+
+/* ============================================================
+ * 1. 参数表（加参数只改这里）
+ * ------------------------------------------------------------
+ * 每行：名字、变量地址、是不是 int、编译默认值、下限、上限、小步、大步、小数位
+ * 表里的 def 只是给人看的；上电时 param_store_init() 会用变量当时的真实值覆盖它，
+ * 所以改 control.c / params.c 的默认值后，这里的注释不用同步也不会出错。
+ * ============================================================ */
+static const param_desc_t s_desc[] = {
+    /* ---------- 转向 PD ---------- */
+    { "kp",     &g_control_params.steer_kp,       0, 0.0100f, 0.0000f,   0.1000f, 0.0010f, 0.0050f, 4 },
+    { "ki",     &g_control_params.steer_ki,       0, 0.0000f, 0.0000f,   0.0200f, 0.0002f, 0.0010f, 4 },
+    { "kd",     &g_control_params.steer_kd,       0, 0.0004f, 0.0000f,   0.0100f, 0.0001f, 0.0005f, 4 },
+    { "lpf",    &g_control_params.err_lpf,        0, 0.5500f, 0.0500f,   1.0000f, 0.0500f, 0.1000f, 2 },
+    { "elim",   &g_control_params.err_limit,      0, 80.00f,  10.00f,   200.00f,  5.0000f, 20.000f, 0 },
+    { "smax",   &g_control_params.steer_max,      0, 0.8500f, 0.2000f,   1.0000f, 0.0500f, 0.2000f, 2 },
+    { "dead",   &g_control_params.err_dead,       0, 2.0000f, 0.0000f,   20.000f, 0.5000f, 2.0000f, 1 },
+    { "dlim",   &g_control_params.d_limit,        0, 800.00f, 50.00f,   5000.00f, 25.000f, 100.00f, 0 },
+    /* ---------- 丢线 / 差速 ---------- */
+    { "hold",   &g_control_params.lost_hold,      0, 0.9700f, 0.5000f,   1.0000f, 0.0100f, 0.0500f, 3 },
+    { "diff",   &g_control_params.diff_gain,      0, 0.8500f, 0.1000f,   1.5000f, 0.0500f, 0.2000f, 2 },
+    /* ---------- 速度 ---------- */
+    { "vbase",  &g_control_params.base_speed,     0, 0.5500f, 0.1000f,   1.0000f, 0.0500f, 0.1000f, 2 },
+    { "vturn",  &g_control_params.speed_turn,     0, 0.3600f, 0.1000f,   1.0000f, 0.0500f, 0.1000f, 2 },
+    { "vshort", &g_control_params.speed_short,    0, 0.3000f, 0.1000f,   1.0000f, 0.0500f, 0.1000f, 2 },
+    { "vega",   &g_control_params.speed_err_gain, 0, 0.3000f, 0.0000f,   1.0000f, 0.0500f, 0.1000f, 2 },
+    { "vmin",   &g_control_params.min_speed,      0, 0.2800f, 0.0000f,   1.0000f, 0.0500f, 0.1000f, 2 },
+    { "slew",   &g_control_params.speed_slew,     0, 2.0000f, 0.2000f,   5.0000f, 0.1000f, 0.5000f, 2 },
+    /* ---------- 视觉（原 params.c） ---------- */
+    { "ratio",  &ratio_thres,          1, 160.00f, 20.00f,  250.00f,  5.0000f, 20.000f, 0 },
+    { "black",  &black_thres,          1, 100.00f, 20.00f,  250.00f,  5.0000f, 20.000f, 0 },
+    { "far1",   &track_far_1,          1, 55.00f,  0.000f,  119.00f,  1.0000f, 5.0000f, 0 },
+    { "far2",   &track_far_2,          1, 70.00f,  0.000f,  119.00f,  1.0000f, 5.0000f, 0 },
+    { "cdelay", &circle_center_delay,  1, 10.00f,  0.000f,  100.00f,  1.0000f, 5.0000f, 0 },
+    { "nbreak", &n_break_area,         1, 1.000f,  0.000f,  4.000f,   1.0000f, 1.0000f, 0 },
+    { "tratio", &track_ratio,          0, 0.2000f, 0.0000f, 1.0000f,  0.0500f, 0.1000f, 2 },
+};
+
+#define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
+
+/* ============================================================
+ * 2. Flash 记录
+ * ------------------------------------------------------------
+ * 放在 256KB Flash 的最后一页（4KB）。CH32V30x 的 FLASH_ErasePage 是按 4KB 页擦的，
+ * 所以整页擦掉再写；一页够放 24 个 float，将来加参数也不用换地址。
+ * ============================================================ */
+#define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
+#define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
+#define PS_VERSION      2u
+#define PS_MAX          24
+
+#ifndef PARAM_AUTOSAVE_MS
+#define PARAM_AUTOSAVE_MS   1500
+#endif
+
+typedef struct {
+    uint32 magic;
+    uint16 version;
+    uint16 count;
+    float  val[PS_MAX];
+    uint16 crc;                 /* 覆盖本结构体 prc 之前的全部字节 */
+    uint16 tail;                /* 固定标记，防止半截数据被当成合法记录 */
+} ps_record_t;
+
+/* ============================================================
+ * 3. 内部状态
+ * ============================================================ */
+static float  s_def[PS_N];      /* 编译默认值快照 */
+static uint8  s_dirty;          /* 1 = 有改动没存 */
+static uint32 s_dirty_ms;       /* 最后一次改动的时间 */
+static uint8  s_warned;         /* “跑的时候不写 Flash”只提示一次 */
+static uint8  s_loaded;         /* 上电时 Flash 里有没有合法记录 */
+
+#define PS_LINE_MAX     48
+static char   s_line[PS_LINE_MAX];
+static uint8  s_line_n;
+static uint32 s_line_ms;
+
+/* ============================================================
+ * 4. 小工具
+ * ============================================================ */
+static float ps_get(int i)
+{
+    if (s_desc[i].is_int) return (float)(*(int *)s_desc[i].addr);
+    return *(float *)s_desc[i].addr;
+}
+
+static void ps_put(int i, float v)
+{
+    const param_desc_t *d = &s_desc[i];
+    if (v < d->min) v = d->min;
+    if (v > d->max) v = d->max;
+    if (d->is_int) {
+        *(int *)d->addr = (int)(v + 0.5f);
+    } else {
+        *(float *)d->addr = v;
+    }
+}
+
+/* CRC16-CCITT（初值 0xFFFF，多项式 0x1021），和上位机那份一致 */
+static uint16 ps_crc16(const uint8 *p, uint32 n)
+{
+    uint16 crc = 0xFFFFu;
+    uint32 i;
+    int    b;
+    for (i = 0; i < n; i++) {
+        crc ^= (uint16)((uint16)p[i] << 8);
+        for (b = 0; b < 8; b++) {
+            if (crc & 0x8000u) crc = (uint16)((crc << 1) ^ 0x1021u);
+            else               crc = (uint16)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+/* 自己解析小数，不依赖 strtof（nano 库的浮点扫描要额外链接） */
+static int ps_parse_float(const char *s, float *out)
+{
+    int    neg = 0, digits = 0;
+    double v = 0.0, scale = 1.0;
+
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+
+    while (*s >= '0' && *s <= '9') { v = v * 10.0 + (double)(*s - '0'); digits++; s++; }
+    if (*s == '.') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            scale *= 0.1;
+            v += (double)(*s - '0') * scale;
+            digits++;
+            s++;
+        }
+    }
+    if (!digits) return 0;
+    *out = (float)(neg ? -v : v);
+    return 1;
+}
+
+static int ps_parse_int(const char *s, int *out)
+{
+    int v = 0, digits = 0;
+    while (*s == ' ') s++;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); digits++; s++; }
+    if (!digits) return 0;
+    *out = v;
+    return 1;
+}
+
+int param_store_name_to_index(const char *name)
+{
+    int i;
+    for (i = 0; i < PS_N; i++) {
+        if (strcmp(name, s_desc[i].name) == 0) return i;
+    }
+    return -1;
+}
+
+/* ============================================================
+ * 5. Flash 读写
+ * ============================================================ */
+int param_store_save(void)
+{
+    ps_record_t rec;
+    const ps_record_t *back;
+    int  i, ok;
+
+    memset(&rec, 0, sizeof(rec));
+    rec.magic   = PS_MAGIC;
+    rec.version = PS_VERSION;
+    rec.count   = (uint16)PS_N;
+    for (i = 0; i < PS_N; i++) rec.val[i] = ps_get(i);
+    rec.crc  = ps_crc16((const uint8 *)&rec, (uint32)offsetof(ps_record_t, crc));
+    rec.tail = 0xA55Au;
+
+    FLASH_Unlock();
+    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_PGERR | FLASH_FLAG_WRPRTERR);
+
+    ok = (FLASH_ErasePage(PS_PAGE_ADDR) == FLASH_COMPLETE);
+    if (ok) {
+        const uint16 *h = (const uint16 *)&rec;
+        uint32 n = (uint32)(sizeof(rec) / 2u);
+        for (i = 0; i < (int)n; i++) {
+            if (FLASH_ProgramHalfWord(PS_PAGE_ADDR + (uint32)i * 2u, h[i]) != FLASH_COMPLETE) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    FLASH_Lock();
+
+    /* 回读校验：Flash 写坏了要能发现，不能默默当作存好了 */
+    back = (const ps_record_t *)PS_PAGE_ADDR;
+    if (ok) {
+        ok = (back->magic == PS_MAGIC) &&
+             (back->tail == 0xA55Au) &&
+             (memcmp(back, &rec, sizeof(rec)) == 0);
+    }
+
+    if (ok) {
+        s_dirty = 0;
+        s_loaded = 1;
+    }
+    return ok ? 0 : -1;
+}
+
+int param_store_load(void)
+{
+    const ps_record_t *p = (const ps_record_t *)PS_PAGE_ADDR;
+    uint16 crc;
+    int i;
+
+    if (p->magic != PS_MAGIC)   return -1;   /* 从没存过 */
+    if (p->version != PS_VERSION) return -2; /* 老版本记录，丢掉 */
+    if (p->count != (uint16)PS_N || p->count > PS_MAX) return -3;
+    if (p->tail != 0xA55Au)     return -4;
+
+    crc = ps_crc16((const uint8 *)p, (uint32)offsetof(ps_record_t, crc));
+    if (crc != p->crc)          return -5;   /* 坏了 */
+
+    for (i = 0; i < PS_N; i++) ps_put(i, p->val[i]);
+
+    s_dirty  = 0;
+    s_loaded = 1;
+    return 0;
+}
+
+void param_store_defaults(void)
+{
+    int i;
+    for (i = 0; i < PS_N; i++) ps_put(i, s_def[i]);
+    s_dirty = 1;
+    s_dirty_ms = app_get_ms();
+}
+
+/* ============================================================
+ * 6. 对外接口
+ * ============================================================ */
+int   param_store_count(void) { return PS_N; }
+
+const param_desc_t *param_store_at(int i)
+{
+    if (i < 0 || i >= PS_N) return (const param_desc_t *)0;
+    return &s_desc[i];
+}
+
+float param_store_value(int i)
+{
+    if (i < 0 || i >= PS_N) return 0.0f;
+    return ps_get(i);
+}
+
+int param_store_set(int i, float v)
+{
+    if (i < 0 || i >= PS_N) return -1;
+
+    if (s_desc[i].is_int) {
+        /* int 参数按整数比较，避免 0.4 之类的抖动反复触发保存 */
+        int nv;
+        if (v < s_desc[i].min) v = s_desc[i].min;
+        if (v > s_desc[i].max) v = s_desc[i].max;
+        nv = (int)(v + 0.5f);
+        if (*(int *)s_desc[i].addr == nv) return 0;
+        *(int *)s_desc[i].addr = nv;
+    } else {
+        if (v < s_desc[i].min) v = s_desc[i].min;
+        if (v > s_desc[i].max) v = s_desc[i].max;
+        if (*(float *)s_desc[i].addr == v) return 0;
+        *(float *)s_desc[i].addr = v;
+    }
+
+    s_dirty    = 1;
+    s_dirty_ms = app_get_ms();
+    s_warned   = 0;
+    return 1;
+}
+
+int param_store_dirty(void) { return s_dirty ? 1 : 0; }
+
+void param_store_init(void)
+{
+    int i, r;
+
+    for (i = 0; i < PS_N; i++) s_def[i] = ps_get(i);
+
+    s_dirty    = 0;
+    s_dirty_ms = app_get_ms();
+    s_warned   = 0;
+    s_loaded   = 0;
+
+    r = param_store_load();
+    if (r == 0) {
+        printf("[PS] %d params loaded from flash (auto-saved last time)\r\n", PS_N);
+    } else if (r == -1) {
+        printf("[PS] no saved params, using compiled defaults\r\n");
+    } else {
+        printf("[PS] saved params invalid (%d), using compiled defaults\r\n", r);
+    }
+}
+
+void param_store_task(void)
+{
+    uint32 now;
+
+    param_store_line_idle();
+
+    if (!s_dirty) return;
+
+    now = app_get_ms();
+    if ((uint32)(now - s_dirty_ms) < (uint32)PARAM_AUTOSAVE_MS) return;
+
+    /* 车在跑的时候不写 Flash：擦一页要几十毫秒，控制中断会被拖住。
+     * 等停下来（0/1 模式或按 M 停车）再写，值一直在 RAM 里生效。 */
+    if (app_is_enabled()) {
+        if (!s_warned) {
+            s_warned = 1;
+            bt_link_flush();
+            printf("[PS] params changed, will auto-save after STOP\r\n");
+        }
+        return;
+    }
+
+    if (param_store_save() == 0) {
+        bt_link_flush();
+        printf("@AUTOSAVE ok %d\r\n", PS_N);
+    } else {
+        bt_link_flush();
+        printf("@AUTOSAVE fail\r\n");
+    }
+}
+
+/* ============================================================
+ * 7. 蓝牙命令行
+ * ============================================================ */
+static void ps_print_v(float v, uint8 dot)
+{
+    printf("%.*f", (int)dot, (double)v);
+}
+
+void param_store_dump(void)
+{
+    int i;
+    for (i = 0; i < PS_N; i++) {
+        const param_desc_t *d = &s_desc[i];
+        printf("@P %d %s ", i, d->name);
+        ps_print_v(ps_get(i), d->dot);   printf(" ");
+        ps_print_v(d->min, d->dot);      printf(" ");
+        ps_print_v(d->max, d->dot);      printf(" ");
+        ps_print_v(s_def[i], d->dot);    printf(" %d\r\n", (int)d->dot);
+    }
+    printf("@PEND %d %d %d\r\n", PS_N, s_dirty ? 1 : 0, s_loaded ? 1 : 0);
+}
+
+static void ps_do_set(const char *arg)
+{
+    char  name[PS_LINE_MAX];
+    const char *eq;
+    const char *p;
+    float v;
+    int   idx, n;
+
+    eq = strchr(arg, '=');
+    if (!eq) {
+        bt_link_flush();
+        printf("@ERR noeq\r\n");
+        return;
+    }
+
+    n = (int)(eq - arg);
+    while (n > 0 && arg[n - 1] == ' ') n--;
+    p = arg;
+    while (n > 0 && *p == ' ') { p++; n--; }
+    if (n <= 0 || n >= PS_LINE_MAX) {
+        bt_link_flush();
+        printf("@ERR bad\r\n");
+        return;
+    }
+    memcpy(name, p, (size_t)n);
+    name[n] = 0;
+
+    if (name[0] == '#') {
+        if (!ps_parse_int(&name[1], &idx)) idx = -1;
+    } else {
+        idx = param_store_name_to_index(name);
+    }
+
+    if (idx < 0 || idx >= PS_N) {
+        bt_link_flush();
+        printf("@ERR unknown %s\r\n", name);
+        return;
+    }
+
+    bt_link_flush();
+    if (!ps_parse_float(eq + 1, &v)) {
+        printf("@ERR badnum %s\r\n", name);
+        return;
+    }
+
+    (void)param_store_set(idx, v);
+
+    printf("@OK %s ", s_desc[idx].name);
+    ps_print_v(param_store_value(idx), s_desc[idx].dot);
+    printf("\r\n");
+}
+
+void param_store_line_idle(void)
+{
+    if (s_line_n && (uint32)(app_get_ms() - s_line_ms) > 400u) {
+        s_line_n = 0;       /* 半截命令（比如手敲串口助手没发回车）超时丢掉 */
+    }
+}
+
+int param_store_line_feed(uint8 ch)
+{
+    /* 只有这 5 个字母开头才算调参命令行，其它单字符命令（0~5/b/v/g/s...）不受影响 */
+    if (s_line_n == 0) {
+        if (ch != '?' && ch != 'P' && ch != 'S' && ch != 'L' && ch != 'R') return 0;
+        s_line[0] = (char)ch;
+        s_line_n  = 1;
+        s_line_ms = app_get_ms();
+        return 1;
+    }
+
+    s_line_ms = app_get_ms();
+
+    if (ch == '\n' || ch == '\r') {
+        s_line[s_line_n] = 0;
+        s_line_n = 0;
+        param_store_command(s_line);
+        return 1;
+    }
+
+    if (ch >= 32 && ch < 127 && s_line_n < (PS_LINE_MAX - 1)) {
+        s_line[s_line_n++] = (char)ch;
+    }
+    return 1;
+}
+
+void param_store_command(const char *s)
+{
+    int r;
+
+    bt_link_flush();
+
+    switch (s[0]) {
+    case '?':
+        param_store_dump();
+        break;
+
+    case 'P':
+        ps_do_set(&s[1]);
+        break;
+
+    case 'S':
+        r = param_store_save();
+        if (r == 0) printf("@SAVE ok %d\r\n", PS_N);
+        else        printf("@SAVE fail\r\n");
+        break;
+
+    case 'L':
+        r = param_store_load();
+        if (r == 0) printf("@LOAD ok %d\r\n", PS_N);
+        else        printf("@LOAD none %d\r\n", r);
+        param_store_dump();
+        break;
+
+    case 'R':
+        param_store_defaults();
+        (void)param_store_save();       /* 默认值也写回 Flash，下次上电还是默认值 */
+        printf("@DEF ok\r\n");
+        param_store_dump();
+        break;
+
+    default:
+        break;
+    }
+}

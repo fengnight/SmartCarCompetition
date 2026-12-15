@@ -16,6 +16,7 @@
 #include "dbg.h"
 #include "bsp_motor.h"
 #include "bt_link.h"
+#include "param_store.h"
 #include "ui.h"
 
 int main(void)
@@ -67,5 +68,6 @@ int main(void)
         app_camera_task();
         dbg_task();
         ui_task();
+        param_store_task();              /* 调完参数自动存 Flash（车停着才写） */
     }
 }

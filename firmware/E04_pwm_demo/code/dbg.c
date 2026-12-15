@@ -5,6 +5,7 @@
 #include "camera.h"
 #include "control.h"
 #include "bt_link.h"
+#include "param_store.h"
 
 static volatile dbg_mode_t s_mode = DBG_RUN;
 static int      s_csv_on = 1;
@@ -32,6 +33,10 @@ static void dbg_help(void)
     printf(" o oscilloscope   p params/stat   c clear stat   h help\r\n");
     printf("---- wireless (bluetooth) ----\r\n");
     printf(" b telemetry   v image   g size(94x60/188x120)   s src(IPM/RAW)\r\n");
+    printf("---- online tuning (must end with Enter) ----\r\n");
+    printf(" ? list all   P<name>=<val> set   S save   L load   R reset\r\n");
+    printf("   e.g.  Pkp=0.021   Pvbase=0.55   P#3=0.0008\r\n");
+    printf("   changed params auto-save to Flash 1.5s after the car stops\r\n");
     printf("--------------------------------------\r\n");
 }
 
@@ -114,6 +119,10 @@ static void dbg_send_image(void)
 
 static void dbg_command(uint8 ch)
 {
+    /* 调参命令行（? / P / S / L / R 开头，以回车结尾）优先；
+     * 这个字节被命令行吃掉就直接返回，不影响下面那些单字符命令。 */
+    if (param_store_line_feed(ch)) return;
+
     /* 先把手里的二进制帧发完，保证文本不会插进帧中间导致 CRC 失败 */
     bt_link_flush();
 
