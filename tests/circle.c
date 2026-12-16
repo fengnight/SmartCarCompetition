@@ -39,7 +39,7 @@ static void test_inner_wheel(int side)
     params.diff_gain = 1.5f;
     control_input_t in = {0};
     in.valid = 1;
-    in.circle_bias = side * params.steer_max;
+    state.steer_cmd = side * params.steer_max;
     in.lane_status = side < 0 ? LANE_LEFT_TURN : LANE_RIGHT_TURN;
     control_output_t out = control_update(&state, &params, &in, 0.005f);
     float inner = side < 0 ? out.wheel_l : out.wheel_r;
@@ -47,6 +47,18 @@ static void test_inner_wheel(int side)
     assert(inner > 0.0f && inner < outer);
     assert(inner >= 0.299f * out.speed);
 
+    state.err_f = side * 55.0f;
+    out = control_update(&state, &params, &in, 0.005f);
+    inner = side < 0 ? out.wheel_l : out.wheel_r;
+    assert(inner >= 0.099f * out.speed && inner <= 0.101f * out.speed);
+    state.err_f = -side * 55.0f;
+    out = control_update(&state, &params, &in, 0.005f);
+    inner = side < 0 ? out.wheel_l : out.wheel_r;
+    assert(inner >= 0.299f * out.speed);
+
+    in.circle_bias = side * params.steer_max;
+    out = control_update(&state, &params, &in, 0.005f);
+    assert((side < 0 ? out.wheel_l : out.wheel_r) == 0.0f);
     in.lane_status = LANE_CIRCLE;
     out = control_update(&state, &params, &in, 0.005f);
     assert((side < 0 ? out.wheel_l : out.wheel_r) == 0.0f);

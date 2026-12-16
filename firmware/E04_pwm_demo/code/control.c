@@ -170,13 +170,23 @@ control_output_t control_update(control_state_t *st,
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
     float steer = st->steer_cmd;
-    if (in->circle_bias && in->valid)
+    int active_turn = in->circle_bias != 0.0f && in->valid;
+    if (active_turn)
         steer = clampf(in->circle_bias, -p->steer_max, p->steer_max);
     float d = steer * p->diff_gain;
-    /* Keep the inner wheel moving through ordinary and right-angle bends.
-     * Ring entry and tracking keep their separately tuned differential. */
-    if (in->lane_status != LANE_CIRCLE)
-        d = clampf(d, -0.70f, 0.70f);
+    /* Use the wider differential only when the filtered error supports the
+     * turn direction. Corner and ring overrides have their own confirmation. */
+    if (in->lane_status != LANE_CIRCLE && !active_turn) {
+        float cap = 0.70f;
+        int consistent_turn = in->valid && !in->lost &&
+            ((in->lane_status == LANE_LEFT_TURN && steer < 0.0f && st->err_f < 0.0f) ||
+             (in->lane_status == LANE_RIGHT_TURN && steer > 0.0f && st->err_f > 0.0f));
+        if (consistent_turn) {
+            float sharpness = clampf((fabsf(st->err_f) - 25.0f) / 30.0f, 0.0f, 1.0f);
+            cap += 0.20f * sharpness;
+        }
+        d = clampf(d, -cap, cap);
+    }
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);
 
