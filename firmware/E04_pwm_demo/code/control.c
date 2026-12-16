@@ -209,6 +209,8 @@ control_output_t control_update(control_state_t *st,
 void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f)
 {
     in->circle_bias = in->ring_cap = 0;
+    if (s->phase == R_CONFIRM && in->valid && f->tracked)
+        in->ring_cap = ring_params.speed;
     if (s->phase < R_TURN_IN || s->phase > R_EXIT) return;
     in->ring_cap = ring_params.speed;
     if (!in->valid || !f->tracked) return;

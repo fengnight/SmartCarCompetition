@@ -9,6 +9,7 @@ static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
     s->phase = phase;
     s->since = now;
     s->hits = 0;
+    s->strong_hits = 0;
     ring_mode = phase == R_TURN_IN || phase == R_LOOP ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
 }
@@ -58,6 +59,7 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             s->started = now;
             enter(s, R_CONFIRM, now);
             s->hits = 1;
+            s->strong_hits = !!f->strong_evidence;
             s->last_evidence = now;
             s->reason = R_REASON_NONE;
         }
@@ -72,7 +74,10 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             enter(s, R_IDLE, now);
         } else if (fresh && side == s->side) {
             s->last_evidence = now;
-            if (++s->hits >= 3 && elapsed >= (uint32_t)p->conf_ms)
+            ++s->hits;
+            if (f->strong_evidence) ++s->strong_hits;
+            if ((s->hits >= 3 && elapsed >= (uint32_t)p->conf_ms) ||
+                (f->strong_evidence && s->strong_hits >= 2 && elapsed >= 20u))
                 enter(s, R_TURN_IN, now);
         }
         break;

@@ -15,10 +15,11 @@ typedef struct {
     int evidence, tracked, left, right, straight;
     int corner_row;
     float corner;
+    int strong_evidence;
 } ring_frame_t;
 typedef struct {
     ring_phase_t phase;
-    int side, hits, blocked;
+    int side, hits, blocked, strong_hits;
     ring_reason_t reason;
     uint32_t started, since, last_frame, last_evidence, faults;
 } ring_state_t;

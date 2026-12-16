@@ -64,8 +64,30 @@ static void test_inner_wheel(int side)
     assert((side < 0 ? out.wheel_l : out.wheel_r) == 0.0f);
 }
 
+static void test_fast_confirmation(int side)
+{
+    ring_state_t state = {0};
+    ring_frame_t frame = {.evidence = side, .tracked = 2, .strong_evidence = 1};
+    control_input_t in = {.valid = 1};
+    ring_tick(&state, 0, 1, 1, &frame);
+    ring_apply(&in, &state, &frame);
+    assert(state.phase == R_CONFIRM && in.ring_cap == ring_params.speed && !in.circle_bias);
+    ring_tick(&state, 25, 1, 0, &frame);
+    assert(state.phase == R_CONFIRM);
+    ring_tick(&state, 45, 1, 1, &frame);
+    assert(state.phase == R_TURN_IN && state.side == side);
+
+    ring_tick(&state, 50, 0, 0, &frame);
+    ring_tick(&state, 60, 1, 1, &frame);
+    frame.evidence = -side;
+    ring_tick(&state, 85, 1, 1, &frame);
+    assert(state.phase == R_IDLE && state.reason == R_REASON_OPPOSITE);
+}
+
 int main(void)
 {
+    test_fast_confirmation(-1);
+    test_fast_confirmation(1);
     test_inner_wheel(-1);
     test_inner_wheel(1);
     assert(ring_vision_side(2, 3, 0, 1, 0) == 1);
