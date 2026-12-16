@@ -47,7 +47,7 @@
 #define BT_TX_SIZE          1024        /* 发送环形缓冲（字节） */
 #define BT_IMG_BUF          8192        /* 编码后的图像缓冲（够 188x120 典型 4KB） */
 
-#define BT_TELEM_LEN        68
+#define BT_TELEM_LEN        70
 #define BT_EDGE_LEN         (MT9V03X_H * 3)
 #define BT_VISION_LEN       14
 
@@ -214,10 +214,12 @@ static uint16 bt_build_telem(uint8 *b)
     ring_state_t rs = app_ring_snapshot();
     o = put_u8(b, o, (uint8)rs.phase);
     o = put_u8(b, o, (uint8)rs.side);
-    o = put_u8(b, o, (uint8)(rs.phase == R_LOOP ? rs.side : 0));
+    o = put_u8(b, o, (uint8)(rs.phase == R_TURN_IN || rs.phase == R_LOOP ? rs.side : 0));
     o = put_u8(b, o, (uint8)ring_frame.evidence);
     o = put_u32(b, o, rs.phase == R_IDLE ? 0 : app_get_ms() - rs.since);
     o = put_u32(b, o, rs.faults);
+    o = put_u8(b, o, (uint8)rs.reason);
+    o = put_u8(b, o, (uint8)(rs.hits > 255 ? 255 : rs.hits));
 
     return o;
 }

@@ -64,7 +64,7 @@ RING_FIELDS = ["ring_state", "ring_side", "ring_mode", "ring_evid", "ring_ms", "
 
 CSV_COLS = ["t_ms", "fps", "err", "err1", "err2", "lane", "lost", "valid",
             "steer", "speed", "duty_l", "duty_r", "vis_us", "mode",
-            "err_f", "wheel_l", "wheel_r", "age_ms", "cam_ok", "circle"] + RING_FIELDS
+            "err_f", "wheel_l", "wheel_r", "age_ms", "cam_ok", "circle"] + RING_FIELDS + ["ring_reason", "ring_hits"]
 
 
 # ----------------------------------------------------------------------
@@ -175,6 +175,8 @@ def parse_telem(body):
     result = dict(zip(TELEM_FIELDS, struct.unpack(TELEM_FMT, body[:TELEM_LEN])))
     if len(body) >= 68:
         result.update(zip(RING_FIELDS, struct.unpack_from("<BbbbII", body, 56)))
+    if len(body) >= 70:
+        result["ring_reason"], result["ring_hits"] = body[68:70]
     return result
 
 
@@ -2213,7 +2215,13 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
 
         if "ring_state" in t:
             candidate = {-1: "左", 0: "无", 1: "右"}.get(t["ring_evid"], "?")
-            set_text(ring_detail, f"环岛候选 {candidate}    超时 {t['ring_fault']} 次")
+            diagnostic = ""
+            if "ring_reason" in t:
+                reasons = ("", "已关闭", "待闭环", "丢跟踪点", "方向冲突",
+                           "证据中断", "断帧", "未找到内边线", "总超时", "未找到出口")
+                reason = t["ring_reason"]
+                diagnostic = " / " + (reasons[reason] or f"证据 {t['ring_hits']}")
+            set_text(ring_detail, f"环岛候选 {candidate}    超时 {t['ring_fault']} 次" + diagnostic)
             phase = ("待机", "确认", "入环", "环内", "出环", "冷却")[t["ring_state"] % 6]
             side = {-1: "左", 0: "无", 1: "右"}.get(t["ring_side"], "?")
             set_text(chips["环岛"], "%s/%s %dms" % (phase, side, t["ring_ms"]))
@@ -2898,6 +2906,8 @@ def selftest():
     assert TELEM_LEN == 56, TELEM_LEN
     ext = parse_telem(body + struct.pack("<BbbbII", 3,-1,-1,0,123,4))
     assert ext["ring_side"] == -1 and ext["ring_ms"] == 123 and ext["ring_fault"] == 4
+    diagnostic = parse_telem(body + struct.pack("<BbbbII", 3, -1, -1, 0, 123, 4) + bytes((7, 2)))
+    assert diagnostic["ring_reason"] == 7 and diagnostic["ring_hits"] == 2
 
     gw, gh = 94, 60
     nib = bytearray()

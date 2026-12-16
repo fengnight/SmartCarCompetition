@@ -9,14 +9,14 @@ static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
     s->phase = phase;
     s->since = now;
     s->hits = 0;
-    s->missed = 0;
-    ring_mode = phase == R_LOOP ? s->side : 0;
+    ring_mode = phase == R_TURN_IN || phase == R_LOOP ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
 }
 
-static void abort_ring(ring_state_t *s, uint32_t now)
+static void abort_ring(ring_state_t *s, uint32_t now, ring_reason_t reason)
 {
     ++s->faults;
+    s->reason = reason;
     s->blocked = 1; /* require clear evidence before rearming */
     enter(s, R_IDLE, now);
 }
@@ -28,23 +28,26 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     int side = f->tracked ? f->evidence : 0;
     int edge = s->side < 0 ? f->left : f->right;
     if (!enabled || !p->en) {
+        if (!p->en) s->reason = R_REASON_DISABLED;
+        else if (s->reason == R_REASON_NONE) s->reason = R_REASON_NOT_RUNNING;
         enter(s, R_IDLE, now);
         s->blocked = 0;
         return;
     }
     if (s->phase != R_IDLE && now - s->started >= (uint32_t)p->max_ms) {
-        abort_ring(s, now);
+        abort_ring(s, now, R_REASON_TOTAL_TIMEOUT);
         return;
     }
     if (s->phase == R_CONFIRM && now - s->last_frame >= 150u) {
+        s->reason = R_REASON_NO_FRAME;
         enter(s, R_IDLE, now);
         return;
     }
-    if (fresh) s->last_frame = now;
     if (s->phase >= R_TURN_IN && s->phase <= R_EXIT && now - s->last_frame >= 150u) {
-        abort_ring(s, now);
+        abort_ring(s, now, R_REASON_NO_FRAME);
         return;
     }
+    if (fresh) s->last_frame = now;
     switch (s->phase) {
     case R_IDLE:
         if (!fresh) break;
@@ -55,15 +58,20 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             s->started = now;
             enter(s, R_CONFIRM, now);
             s->hits = 1;
+            s->last_evidence = now;
+            s->reason = R_REASON_NONE;
         }
         break;
     case R_CONFIRM:
-        if (!fresh) break;
-        if (!f->tracked || (side && side != s->side)) {
+        if (fresh && (!f->tracked || (side && side != s->side))) {
+            s->reason = f->tracked ? R_REASON_OPPOSITE : R_REASON_NO_TRACK;
             enter(s, R_IDLE, now);
-        } else if (!side) {
-            if (++s->missed >= 2) enter(s, R_IDLE, now);
-        } else {
+        } else if (now - s->last_evidence > 85u ||
+                   elapsed > (uint32_t)p->conf_ms + 150u) {
+            s->reason = R_REASON_EVIDENCE_GAP;
+            enter(s, R_IDLE, now);
+        } else if (fresh && side == s->side) {
+            s->last_evidence = now;
             if (++s->hits >= 3 && elapsed >= (uint32_t)p->conf_ms)
                 enter(s, R_TURN_IN, now);
         }
@@ -73,14 +81,14 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             if (f->tracked && edge >= 0 && !f->straight) ++s->hits;
             else s->hits = 0;
         }
-        if (elapsed >= (uint32_t)p->turn_ms) {
-            if (s->hits >= 2) enter(s, R_LOOP, now);
-            else abort_ring(s, now);
-        }
+        if (fresh && elapsed >= (uint32_t)p->turn_ms / 2u && s->hits >= 3)
+            enter(s, R_LOOP, now);
+        else if (elapsed >= (uint32_t)p->turn_ms)
+            abort_ring(s, now, R_REASON_NO_INNER_EDGE);
         break;
     case R_LOOP:
         if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
-            abort_ring(s, now);
+            abort_ring(s, now, R_REASON_NO_EXIT);
         } else if (fresh && elapsed >= (uint32_t)p->loop_ms) {
             if (f->tracked && (edge < 0 || f->straight)) ++s->hits;
             else s->hits = 0;

@@ -1,4 +1,5 @@
 #include "camera.h"
+#include "../../firmware/E04_pwm_demo/code/ring_vision.h"
 #include "../../firmware/E04_pwm_demo/code/corner.h"
 #include "../../firmware/E04_pwm_demo/code/ring_ctrl.h"
 
@@ -1108,6 +1109,7 @@ static inline int _circle_y_search(const int x, const float dx, int start_y, int
     for (now_y = start_y; now_y > end_y; now_y -= 1)
     {
         now_x = (int)(x + dx * (now_y - start_y));
+        if (now_x < 0 || now_x >= MT9V03X_W) return -1;
         int tmp = AT_Y(now_x, now_y);
         if (is_white == 0)
         {
@@ -1212,26 +1214,9 @@ CircleType_t circle_process(int start_x)
         if (l_searched[i] > 0) l_valid++;
     }
 
-    if (l_valid > 2 && r_valid > 2)
-    {
-        //左右都有，应该是十字之类的
-        return CIRCLE_TYPE_NONE;
-    }
-    else if (l_valid > 1)
-    {
-        if (check_group(l_searched) == 1)
-        {
-            return CIRCLE_TYPE_LEFT;
-        }
-    }
-    else if (r_valid > 1)
-    {
-        if (check_group(r_searched) == 1)
-        {
-            return CIRCLE_TYPE_RIGHT;
-        }
-    }
-    return CIRCLE_TYPE_NONE;
+    int side = ring_vision_side(l_valid, r_valid, check_group(l_searched),
+                                check_group(r_searched), center_end_row >= 45);
+    return side < 0 ? CIRCLE_TYPE_LEFT : side > 0 ? CIRCLE_TYPE_RIGHT : CIRCLE_TYPE_NONE;
 }
 
 int circle_prosses_second(int start_x, CircleType_t circle_type)
@@ -1468,7 +1453,12 @@ void image_process()
     }
 
     /* Publish evidence only. Control owns confirmation and all timers. */
-    if (ring_params.en && center_x_cnt && center_end_row < 45 && fabsf(avr_err) < 6) {
+    /* A nearby entrance can shorten the center line. In that range
+     * circle_process requires more unilateral arc samples. */
+    if (ring_params.en && !mode && center_x_cnt >= 3 &&
+        m7_0_data.lane_status != LANE_Z_CURVE &&
+        !(l_center_len > 15 && r_center_len > 15) &&
+        center_end_row < 60 && fabsf(avr_err) < (center_end_row < 45 ? 6 : 10)) {
         CircleType_t t = circle_process(last_start_x);
         ring_frame.evidence = t == CIRCLE_TYPE_LEFT ? -1 : t == CIRCLE_TYPE_RIGHT ? 1 : 0;
     }

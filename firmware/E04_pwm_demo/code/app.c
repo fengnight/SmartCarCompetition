@@ -221,7 +221,9 @@ void app_tick(void)
     if (!frame.tracked) in.valid = 0;
     {
         ring_phase_t before = ring.phase;
-        ring_tick(&ring, s_ms, run && auto_mode, in.updated, &frame);
+        /* DBG_RUN is the operator-selected autonomous mode. The legacy
+         * visual navigation mode can remain STOP after reacquiring a line. */
+        ring_tick(&ring, s_ms, run, in.updated, &frame);
         /* 只在相位真正跳变时响：进环 = 进入 TURN_IN，出环 = 进入 EXIT。
          * 用"前后对比"而不是"当前相位等于"，否则整个入环期间每 5ms 都要重触发。 */
         if (ring.phase != before) {
