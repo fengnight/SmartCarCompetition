@@ -9,8 +9,7 @@ static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
     s->phase = phase;
     s->since = now;
     s->hits = 0;
-    s->strong_hits = 0;
-    ring_mode = phase == R_TURN_IN || phase == R_LOOP ? s->side : 0;
+    ring_mode = phase == R_LOOP ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
 }
 
@@ -59,25 +58,18 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             s->started = now;
             enter(s, R_CONFIRM, now);
             s->hits = 1;
-            s->strong_hits = !!f->strong_evidence;
-            s->last_evidence = now;
             s->reason = R_REASON_NONE;
         }
         break;
     case R_CONFIRM:
-        if (fresh && (!f->tracked || (side && side != s->side))) {
-            s->reason = f->tracked ? R_REASON_OPPOSITE : R_REASON_NO_TRACK;
+        if (!fresh) break;
+        if (side != s->side) {
+            s->reason = !f->tracked ? R_REASON_NO_TRACK :
+                        side ? R_REASON_OPPOSITE : R_REASON_EVIDENCE_GAP;
             enter(s, R_IDLE, now);
-        } else if (now - s->last_evidence > 85u ||
-                   elapsed > (uint32_t)p->conf_ms + 150u) {
-            s->reason = R_REASON_EVIDENCE_GAP;
-            enter(s, R_IDLE, now);
-        } else if (fresh && side == s->side) {
-            s->last_evidence = now;
+        } else {
             ++s->hits;
-            if (f->strong_evidence) ++s->strong_hits;
-            if ((s->hits >= 3 && elapsed >= (uint32_t)p->conf_ms) ||
-                (f->strong_evidence && s->strong_hits >= 2 && elapsed >= 20u))
+            if (elapsed >= (uint32_t)p->conf_ms)
                 enter(s, R_TURN_IN, now);
         }
         break;
@@ -86,10 +78,10 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             if (f->tracked && edge >= 0 && !f->straight) ++s->hits;
             else s->hits = 0;
         }
-        if (fresh && elapsed >= (uint32_t)p->turn_ms / 2u && s->hits >= 3)
-            enter(s, R_LOOP, now);
-        else if (elapsed >= (uint32_t)p->turn_ms)
-            abort_ring(s, now, R_REASON_NO_INNER_EDGE);
+        if (elapsed >= (uint32_t)p->turn_ms) {
+            if (s->hits >= 2) enter(s, R_LOOP, now);
+            else abort_ring(s, now, R_REASON_NO_INNER_EDGE);
+        }
         break;
     case R_LOOP:
         if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
