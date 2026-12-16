@@ -2212,11 +2212,14 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         chips["帧龄"].config(fg=GREEN if age < 150 else (AMBER if age < 400 else RED))
 
         if "ring_state" in t:
+            candidate = {-1: "左", 0: "无", 1: "右"}.get(t["ring_evid"], "?")
+            set_text(ring_detail, f"环岛候选 {candidate}    超时 {t['ring_fault']} 次")
             phase = ("待机", "确认", "入环", "环内", "出环", "冷却")[t["ring_state"] % 6]
             side = {-1: "左", 0: "无", 1: "右"}.get(t["ring_side"], "?")
             set_text(chips["环岛"], "%s/%s %dms" % (phase, side, t["ring_ms"]))
             chips["环岛"].config(fg=ACC if t["ring_state"] else DIM)
         else:
+            set_text(ring_detail, "未收到环岛扩展遥测")
             set_text(chips["环岛"], "未启用（老遥测）")
             chips["环岛"].config(fg=MUTED)
 
@@ -2700,7 +2703,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         tgt.pack(side="left", padx=(0, z(2)))
         motor_rows[name] = (dir_lbl, bar, pct, tgt)
 
-    stat_card, stat_body, _ = card(right, "状态", "")
+    stat_card, stat_body, ring_detail = card(right, "状态", "环岛候选等待遥测")
     stat_card.pack(fill="x", pady=(z(12), 0))
     chips = {}
     sgrid = tk.Frame(stat_body, bg=CARD)

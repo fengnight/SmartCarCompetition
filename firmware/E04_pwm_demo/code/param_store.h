@@ -41,7 +41,7 @@ typedef struct {
 } param_desc_t;
 
 void  param_store_init(void);      /* 上电：抓默认值 + 从 Flash 读回 */
-void  param_store_task(void);      /* 主循环：只服务蓝牙命令行，不写 Flash */
+void  param_store_task(void);      /* 主循环：服务蓝牙命令行和停车自动保存 */
 
 int   param_store_count(void);
 const param_desc_t *param_store_at(int i);

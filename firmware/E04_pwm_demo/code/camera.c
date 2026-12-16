@@ -1537,9 +1537,6 @@ void image_process()
     // 【输出更新】检查跟踪状态，随后置 cam_err_updated 通知读取方。
     //丢线处理
     (void)check_lost_lane(tracked_point);
-    /* Lane-class hysteresis. Must stay after check_lost_lane: the dead-line logic
-     * needs this frame's raw classification. */
-    m7_0_data.lane_status = lane_stabilize(m7_0_data.lane_status);
     ring_frame.tracked = tracked_point;
     ring_frame.corner_row = center_end_row;
     if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)
@@ -1547,5 +1544,7 @@ void image_process()
             l_center_len, r_center_len, turn_left_end_col, turn_right_end_col);
     ring_frame.straight = tracked_point == 2 && center_end_row < 45 &&
         m7_0_data.lane_status == LANE_LONG_STRAIGHT && fabsf(m7_0_data.cam_err) <= 10;
+    /* Keep exit evidence frame-local. Stabilize only the ordinary lane classification. */
+    m7_0_data.lane_status = lane_stabilize(m7_0_data.lane_status);
     m7_0_data.cam_err_updated = 1;
 }

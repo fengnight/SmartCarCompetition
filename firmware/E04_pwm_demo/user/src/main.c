@@ -68,6 +68,6 @@ int main(void)
         app_camera_task();
         dbg_task();
         ui_task();
-        param_store_task();              /* 只跑蓝牙命令行；Flash 在发车前存 */
+        param_store_task();              /* 蓝牙命令行和停车自动保存 */
     }
 }

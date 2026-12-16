@@ -371,17 +371,10 @@ void param_store_init(void)
 
 void param_store_task(void)
 {
-    param_store_line_idle();     /* 只服务蓝牙命令行 */
-
-    /* 这里不再定时写 Flash（原来 1.5 秒没改动就擦一页，擦写太频繁）。
-     * 参数改动只在 RAM 里生效，屏幕上的 * 一直在；真正落盘由
-     * param_store_flush() 在发车前做一次。 */
-    if (!s_dirty) return;
-
-    if (app_is_enabled() && !s_warned) {
-        s_warned = 1;
-        bt_link_flush();
-        printf("[PS] changed while running: active now, saved before next start\r\n");
+    param_store_line_idle();
+    if (!s_dirty || app_is_enabled()) return;
+    if (app_get_ms() - s_dirty_ms >= PARAM_AUTOSAVE_MS) {
+        if (param_store_flush() != 0) s_dirty_ms = app_get_ms();
     }
 }
 
