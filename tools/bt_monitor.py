@@ -26,6 +26,7 @@ import csv
 import json
 import math
 import os
+import queue
 import struct
 import sys
 import tempfile
@@ -662,10 +663,58 @@ def run_console(port, baud, csv_path, seconds):
 # ----------------------------------------------------------------------
 # 图形界面
 # ----------------------------------------------------------------------
-BG = "#0f1419"
-FG = "#dbe4ee"
-ACC = "#39c0ed"
-DIM = "#6b7a8c"
+PAGE = "#0a0e13"
+CARD = "#111922"
+CARD2 = "#0c131b"
+BORDER = "#1f2d3d"
+FGTXT = "#e8eef6"
+DIM = "#9aaec2"
+MUTED = "#7d90a6"
+ACC = "#4cc2ff"
+GREEN = "#3ddc84"
+AMBER = "#ffb74d"
+RED = "#ff5f56"
+VIOLET = "#c792ea"
+
+UI = "Microsoft YaHei UI"
+MONO = "Consolas"
+
+
+def _dpi_aware():
+    """让 Windows 按真实分辨率画字，别把整个窗口拉伸成糊的"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _dark_titlebar(root):
+    """Win10/11 深色标题栏，和界面配色连成一片"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                              ctypes.c_void_p, wintypes.DWORD]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+        value = ctypes.c_int(1)
+        for attr in (20, 19):          # 20 = Win10 1809+ / Win11，19 = 更老版本
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value),
+                                         ctypes.sizeof(value)) == 0:
+                break
+    except Exception:
+        pass
 
 
 def demo_step(st, phase):
@@ -691,9 +740,13 @@ def demo_step(st, phase):
     t = dict(t_ms=int(time.time() * 1000) % 100000, frames=st.images, fps=31, vis_us=9000,
              err=err, err1=err * 0.8, err2=err * 1.2, err_f=err * 0.9,
              steer=max(-0.85, min(0.85, err / 60.0)), speed=0.55,
-             wheel_l=0.7, wheel_r=0.4,
+             wheel_l=0.70, wheel_r=0.40,
              duty_l=int(7000 * (1 + err / 200.0)), duty_r=int(5500 * (1 - err / 200.0)),
-             mode=5, lane=2, lost=0, valid=1, cam_ok=1, circle=0, age10=1, rsv=0)
+             mode=5, lane=2, lost=0, valid=1, cam_ok=1, circle=0, age10=1,
+             rsv=1 if int(phase * 1.3) % 2 else 2,
+             ring_state=int(phase * 0.8) % 6, ring_side=1 if int(phase) % 2 else -1,
+             ring_mode=1 if int(phase * 0.8) % 6 == 3 else 0, ring_evid=1,
+             ring_ms=int((phase * 1000) % 7000), ring_fault=0)
     st.on_telem(t)
 
 
@@ -762,7 +815,8 @@ class Recorder:
     """行车记录仪：一次运行一个文件夹，存 画面帧 + 数值 + 事件 + 回放网页"""
 
     def __init__(self, root_dir="records"):
-        self.dir = os.path.abspath(os.path.join(root_dir, time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (time.time_ns() // 1000000 % 1000)))
+        self.dir = os.path.abspath(os.path.join(
+            root_dir, time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (time.time_ns() // 1000000 % 1000)))
         self.fdir = os.path.join(self.dir, "frames")
         os.makedirs(self.fdir, exist_ok=True)
         self.rows = []
@@ -770,14 +824,20 @@ class Recorder:
         self.n = 0
         self.t0 = time.time()
         self.telem_path = os.path.join(self.dir, "telemetry.csv")
-        with open(self.telem_path, "w", newline="", encoding="utf-8") as f:
-            csv.DictWriter(f, fieldnames=CSV_COLS).writeheader()
+        # 文件一直开着：以前每帧开关一次文件，Windows 上 10 次/秒的 open/close 很拖速度
+        self._fh = open(self.telem_path, "w", newline="", encoding="utf-8")
+        self._wr = csv.DictWriter(self._fh, fieldnames=CSV_COLS, extrasaction="ignore")
+        self._wr.writeheader()
+        self._fh.flush()
         self.ev("开始记录")
 
     def on_telem(self, t):
         row = dict(t, age_ms=t["age10"] * 10)
-        with open(self.telem_path, "a", newline="", encoding="utf-8") as f:
-            csv.DictWriter(f, fieldnames=CSV_COLS, extrasaction="ignore").writerow(row)
+        try:
+            self._wr.writerow(row)
+            self._fh.flush()
+        except (ValueError, OSError) as e:
+            self.ev("遥测写入失败: %r" % (e,))
 
     def ev(self, msg):
         line = "%s  %s" % (time.strftime("%H:%M:%S"), msg)
@@ -801,6 +861,10 @@ class Recorder:
     def finish(self):
         try:
             self.ev("结束记录，共 %d 帧" % self.n)
+            try:
+                self._fh.close()
+            except Exception:
+                pass
             with open(os.path.join(self.dir, "events.log"), "w", encoding="utf-8") as f:
                 f.write("\n".join(self.events) + "\n")
             html = PLAYBACK_HTML.replace("__DATA__", json.dumps(self.rows, ensure_ascii=False))
@@ -811,453 +875,442 @@ class Recorder:
         return self.dir
 
 
+# ----------------------------------------------------------------------
+# 后台串口：界面只碰队列，串口怎么慢都卡不住窗口
+# ----------------------------------------------------------------------
+class SerialLink:
+    def __init__(self, port_obj):
+        self.port = port_obj
+        self.rx = queue.Queue()
+        self.tx = queue.Queue()
+        self.stop = threading.Event()
+        self.err = None
+        self.thread = threading.Thread(target=self._run, daemon=True, name="bt-link")
+        self.thread.start()
+
+    def _run(self):
+        p = self.port
+        try:
+            while not self.stop.is_set():
+                try:
+                    data = p.read(4096)
+                except Exception as e:
+                    self.err = e
+                    break
+                if data:
+                    self.rx.put(data)
+                chunk = bytearray()
+                while len(chunk) < 512:
+                    try:
+                        chunk += self.tx.get_nowait()
+                    except queue.Empty:
+                        break
+                if chunk:
+                    try:
+                        p.write(bytes(chunk))
+                    except Exception as e:
+                        self.err = e
+                        break
+                if not data:
+                    time.sleep(0.004)
+        finally:
+            try:
+                p.close()
+            except Exception:
+                pass
+
+    def send(self, data):
+        if not self.stop.is_set():
+            self.tx.put(bytes(data))
+
+    def close(self):
+        self.stop.set()
+
+
+# ----------------------------------------------------------------------
+# 画面合成：在摄像头原始分辨率上画，显示时整倍放大（不再逐像素搬 376×240）
+# ----------------------------------------------------------------------
+def _px(rgb, w, h, x, y, col):
+    if 0 <= x < w and 0 <= y < h:
+        o = (y * w + x) * 3
+        rgb[o], rgb[o + 1], rgb[o + 2] = col
+
+
+def overlay_edges(rgb, w, h, edges, grid_w=188, grid_h=120):
+    l, r, c = edges
+    for arr, col in ((l, (0, 255, 0)), (r, (255, 60, 60)), (c, (255, 200, 0))):
+        for gy in range(grid_h):
+            v = arr[gy]
+            if v == 255:
+                continue
+            _px(rgb, w, h, int(v * w / grid_w), int(gy * h / grid_h), col)
+
+
+def overlay_targets(rgb, w, h, pts, grid_w=188, grid_h=120):
+    for (tx, ty) in pts:
+        if tx < 0 or ty < 0:
+            continue
+        px = int(tx * w / grid_w)
+        py = int(ty * h / grid_h)
+        for d in range(-2, 3):
+            _px(rgb, w, h, px + d, py, (0, 255, 255))
+            _px(rgb, w, h, px, py + d, (0, 255, 255))
+
+
+def overlay_error(rgb, w, h, err):
+    x = int((94.0 + err) * w / 188.0)
+    x = max(0, min(w - 1, x))
+    for y in range(h):
+        _px(rgb, w, h, x, y, (255, 0, 255))
+
+
+def compose_rgb(gray, gw, gh, edges=None, tgt=None, err=None):
+    """灰度 + 绿/红边线 + 黄中线 + 青跟踪点 + 紫误差线，合成 gw×gh 的 RGB"""
+    rgb = bytearray(gw * gh * 3)
+    rgb[0::3] = gray
+    rgb[1::3] = gray
+    rgb[2::3] = gray
+    if edges:
+        overlay_edges(rgb, gw, gh, edges)
+    if tgt:
+        overlay_targets(rgb, gw, gh, tgt)
+    if err is not None:
+        overlay_error(rgb, gw, gh, err)
+    return bytes(rgb)
+
+
 def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             rec_dir="records", record_on=True, param_dir="params"):
     import tkinter as tk
     from tkinter import ttk
+    from tkinter import font as tkfont
 
-    VW, VH = 376, 240
+    _dpi_aware()
+    VW, VH = 376, 240          # 画面显示区（设计尺寸，实际按 DPI 放大）
+
     st = State()
     parser = Parser()
     os.makedirs(imgdir, exist_ok=True)
 
-    st_conn = {"port": None, "port_handle": None, "wr": None, "fcsv": None,
-               "msg": "", "baud": baud, "last_draw": 0.0, "last_save": 0.0,
-               "need_image_since": 0.0, "last_nudge": 0.0, "last_rx": 0.0,
-               "rec": None, "rec_fid": -1, "scanning": False, "scan_result": None,
-               "last_demo": 0.0,
-               # ---- 在线调参 ----
-               "params": ParamModel(param_dir), "pend": {},
-               "param_win": None, "param_rebuild_fn": None, "param_rebuild": False,
-               "param_msg_lbl": None}
+    if gui_test:
+        rec_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_rec_guitest")
+        shutil.rmtree(rec_dir, ignore_errors=True)
 
     root = tk.Tk()
-    root.report_callback_exception = lambda *a: _log("Tk 回调异常: %r" % (a[1],))
-    root.title("VisionTrack 图传调试台")
-    root.configure(bg=BG)
-    root.geometry("1000x640")
+    dpi = float(root.winfo_fpixels("1i"))
+    S = max(1.0, min(2.6, dpi / 96.0))
+
+    def z(n):
+        return int(round(n * S))
+
+    try:
+        root.tk.call("tk", "scaling", dpi / 72.0)
+    except tk.TclError:
+        pass
+
+    root.title("VisionTrack · 蓝牙图传调试台")
+    root.configure(bg=PAGE)
+    root.geometry("%dx%d" % (z(1120), z(730)))
+    root.minsize(z(1000), z(730))
+
+    try:
+        tkfont.nametofont("TkDefaultFont").configure(family=UI, size=10)
+        tkfont.nametofont("TkTextFont").configure(family=UI, size=10)
+    except Exception:
+        pass
+
+    root.option_add("*TCombobox*Listbox.background", CARD2)
+    root.option_add("*TCombobox*Listbox.foreground", FGTXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", ACC)
+    root.option_add("*TCombobox*Listbox.selectForeground", PAGE)
+    root.option_add("*TCombobox*Listbox.font", (UI, 10))
 
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
     except Exception:
         pass
-    style.configure("TButton", padding=6, font=("Microsoft YaHei", 10))
-    style.configure("TCombobox", padding=4)
+    style.configure(".", font=(UI, 10))
+    style.configure("Dark.TCombobox", fieldbackground=CARD2, background=CARD,
+                    foreground=FGTXT, arrowcolor=DIM, bordercolor=BORDER,
+                    lightcolor=CARD, darkcolor=CARD, padding=z(5),
+                    selectbackground=CARD2, selectforeground=FGTXT)
+    style.map("Dark.TCombobox",
+              fieldbackground=[("readonly", CARD2)],
+              foreground=[("readonly", FGTXT)],
+              background=[("active", "#182433")],
+              bordercolor=[("focus", ACC)])
 
-    # ---------- 顶栏 ----------
-    top = tk.Frame(root, bg=BG)
-    top.pack(side="top", fill="x", padx=8, pady=6)
+    ui = {
+        "link": None, "opening": None, "connected": False,
+        "port": "", "baud": baud, "demo": bool(demo),
+        "retry_at": 0.0, "last_rx": 0.0, "rx_bytes": 0,
+        "fcsv": None, "wr": None,
+        "rec": None, "rec_fid": -1, "rec_t0": 0.0, "rec_n": 0,
+        "image_base": 0, "last_nudge": 0.0, "last_img_t": 0.0,
+        "seq": 0, "draw_key": None, "bw_t": 0.0, "bw_b": 0, "bw": 0.0,
+        "img_ts": [], "last_draw": 0.0, "last_panel": 0.0, "last_save": 0.0,
+        "err_hist": [], "steer_hist": [], "last_demo": 0.0,
+        "scanning": False, "scan_result": None, "ports": [], "ports_ready": False,
+        "scanning_ports": False, "conn_key": "", "ph_key": None,
+        "pend": {}, "last_param_save": 0.0, "alive": True,
+        "params": ParamModel(param_dir), "param_win": None,
+        "param_rebuild_fn": None, "param_rebuild": False, "param_msg_lbl": None,
+        "img_ms": [], "errors": [],
+    }
+    pm = ui["params"]
 
-    def mkbtn(parent, text, cmd, width=8):
-        b = tk.Button(parent, text=text, command=cmd, width=width,
-                      bg="#1b2634", fg=FG, activebackground="#2a3a4d",
-                      activeforeground="#fff", relief="flat",
-                      font=("Microsoft YaHei", 10))
+    root.report_callback_exception = lambda *a: (
+        ui["errors"].append(repr(a[1])), _log("Tk 回调异常: %r" % (a[1],)))
+
+    photo = {"img": None, "item": None}
+
+    # ================= 通用小部件 =================
+    def label(parent, text="", fg=FGTXT, bg=CARD, size=10, bold=False,
+              mono=False, anchor="w", wrap=0):
+        w = tk.Label(parent, text=text, fg=fg, bg=bg, anchor=anchor, justify="left",
+                     font=(MONO if mono else UI, size, "bold" if bold else "normal"))
+        if wrap:
+            w.config(wraplength=wrap)
+        return w
+
+    def button(parent, text, cmd, kind="ghost"):
+        pal = {"ghost": ("#18222e", FGTXT, "#22303f"),
+               "primary": (ACC, "#04121b", "#6fd0ff"),
+               "rec": ("#1d2a36", "#ff8a80", "#263747")}[kind]
+        b = tk.Button(parent, text=text, command=cmd, bg=pal[0], fg=pal[1],
+                      activebackground=pal[2], activeforeground=pal[1],
+                      relief="flat", bd=0, highlightthickness=0, takefocus=0,
+                      cursor="hand2", padx=z(10), pady=z(5),
+                      font=(UI, 9, "bold" if kind == "primary" else "normal"))
+        b._pal = pal
+        b.bind("<Enter>", lambda e, w=b: w.config(bg=w._pal[2]))
+        b.bind("<Leave>", lambda e, w=b: w.config(bg=w._pal[0]))
         return b
 
-    tk.Label(top, text="串口", bg=BG, fg=DIM).pack(side="left")
-    port_box = ttk.Combobox(top, width=10, values=list_ports())
-    port_box.pack(side="left", padx=(4, 8))
-    baud_box = ttk.Combobox(top, width=8, values=["115200", "230400", "460800"])
-    baud_box.set(str(baud))
-    baud_box.pack(side="left", padx=(0, 8))
-
-    status_lbl = tk.Label(top, text="未连接", bg=BG, fg="#ffb74d",
-                          font=("Microsoft YaHei", 10))
-    status_lbl.pack(side="left", padx=8)
-
-    # ---------- 中间 ----------
-    mid = tk.Frame(root, bg=BG)
-    mid.pack(side="top", fill="both", expand=True, padx=8)
-
-    left = tk.Frame(mid, bg=BG)
-    left.pack(side="left", anchor="n")
-    canvas = tk.Canvas(left, width=VW, height=VH, bg="#000",
-                       highlightthickness=1, highlightbackground="#2a3a4d")
-    canvas.pack()
-    info_lbl = tk.Label(left, text="", bg=BG, fg="#8fe388", anchor="w",
-                        font=("Consolas", 9))
-    info_lbl.pack(fill="x")
-    diag_lbl = tk.Label(left, text="等待连接…", bg=BG, fg=DIM, anchor="w",
-                        justify="left", wraplength=VW, font=("Consolas", 8))
-    diag_lbl.pack(fill="x")
-    wave = tk.Canvas(left, width=VW, height=96, bg="#0a0f14",
-                     highlightthickness=1, highlightbackground="#2a3a4d")
-    wave.pack(pady=(4, 0))
-
-    right = tk.Frame(mid, bg=BG)
-    right.pack(side="left", fill="both", expand=True, padx=(10, 0))
-
-    vision_lbl = tk.Label(right, text="等待数据…", bg=BG, fg=FG, justify="left",
-                          anchor="nw", font=("Consolas", 11))
-    vision_lbl.pack(fill="x")
-
-    # 两个电机面板
-    def motor_panel(parent, title):
-        f = tk.Frame(parent, bg="#141b23", highlightthickness=1,
-                     highlightbackground="#2a3a4d")
-        f.pack(fill="x", pady=4)
-        head = tk.Label(f, text=title, bg="#141b23", fg=ACC, anchor="w",
-                        font=("Microsoft YaHei", 10, "bold"))
-        head.pack(fill="x", padx=6, pady=(4, 0))
-        num = tk.Label(f, text="--", bg="#141b23", fg=FG, anchor="w",
-                       font=("Consolas", 12))
-        num.pack(fill="x", padx=6)
-        bar = tk.Canvas(f, height=18, bg="#0a0f14", highlightthickness=0)
-        bar.pack(fill="x", padx=6, pady=(2, 6))
-        return f, num, bar
-
-    mf_l, ml_l, mb_l = motor_panel(right, "左轮 LEFT")
-    mf_r, ml_r, mb_r = motor_panel(right, "右轮 RIGHT")
-
-    tip = tk.Label(right, text="", bg=BG, fg="#ffb74d", anchor="w",
-                   font=("Microsoft YaHei", 9))
-    tip.pack(fill="x")
-
-    # ---------- 按钮 ----------
-    bottom = tk.Frame(root, bg=BG)
-    bottom.pack(side="bottom", fill="x", padx=8, pady=8)
-
-    def send(ch):
-        p = st_conn["port_handle"]
-        if not p:
-            st_conn["msg"] = "还没连接"
+    def restyle(b, bg, fg, hover):
+        if b._pal == (bg, fg, hover):
             return
-        try:
-            p.write(ch.encode() if isinstance(ch, str) else ch)
-        except Exception as e:
-            st_conn["msg"] = "发送失败: %s" % e
+        b._pal = (bg, fg, hover)
+        b.config(bg=bg, fg=fg, activebackground=hover, activeforeground=fg)
 
-    # ---------- 在线调参 ----------
-    def demo_param_command(txt):
-        """演示模式：不接车也能把调参面板点明白"""
-        pm = st_conn["params"]
-        cmd = txt.strip()
-        lines = []
-        if cmd == "?":
-            for i, (n, v, lo, hi, df, dot) in enumerate(DEMO_PARAMS):
-                lines.append("@P %d %s %s %s %s %s %d"
-                             % (i, n, fmt_val(v, dot), fmt_val(lo, dot),
-                                fmt_val(hi, dot), fmt_val(df, dot), dot))
-            lines.append("@PEND %d 0 1" % len(DEMO_PARAMS))
-        elif cmd.startswith("P") and "=" in cmd:
-            n, v = cmd[1:].split("=", 1)
-            it = pm.by_name(n)
-            if it:
-                try:
-                    it["val"] = float(v)
-                except ValueError:
-                    pass
-                lines.append("@OK %s %s" % (n, fmt_val(it["val"], it["dot"])))
-            else:
-                lines.append("@ERR unknown %s" % n)
-        elif cmd == "S":
-            lines.append("@SAVE ok %d" % len(pm.items))
-        elif cmd == "L":
-            lines.append("@LOAD ok")
-        elif cmd == "R":
-            for it in pm.items:
-                it["val"] = it["def"]
-            lines.append("@DEF ok")
-        for ln in lines:
-            pm.on_line(ln)
-        if any(x.startswith("@PEND") or x.startswith("@DEF") for x in lines):
-            st_conn["param_rebuild"] = True
-        if any(x.startswith("@SAVE") for x in lines):
-            pm.save_local(tag=True)
+    def set_text(w, text):
+        if w.cget("text") != text:
+            w.config(text=text)
 
-    def send_param(txt):
-        if st_conn["port_handle"] == "DEMO":
-            demo_param_command(txt)
+    def card(parent, title, hint=""):
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        head = tk.Frame(outer, bg=CARD)
+        head.pack(fill="x", padx=z(12), pady=(z(9), 0))
+        label(head, title, size=10, bold=True).pack(side="left")
+        h = label(head, hint, fg=MUTED, size=9)
+        h.pack(side="right")
+        body = tk.Frame(outer, bg=CARD)
+        body.pack(fill="both", expand=True, padx=z(12), pady=(z(8), z(12)))
+        return outer, body, h
+
+    # ================= 提示 / 连接状态 =================
+    tip = None
+    conn_dot = None
+    conn_txt = None
+
+    def set_tip(text, tone="info"):
+        colors = {"info": DIM, "ok": GREEN, "warn": AMBER, "err": RED}
+        set_text(tip, text)
+        tip.config(fg=colors.get(tone, DIM))
+
+    def set_conn(kind, text=None):
+        key = (kind, text)
+        if ui["conn_key"] == key:
             return
-        send(txt)
-
-    def open_param_win():
-        pm = st_conn["params"]
-        win = st_conn["param_win"]
-        if win is not None:
-            try:
-                win.deiconify()
-                win.lift()
-                return
-            except Exception:
-                st_conn["param_win"] = None
-
-        win = tk.Toplevel(root)
-        win.title("在线调参 · 调完自动存到车上 Flash")
-        win.configure(bg=BG)
-        win.geometry("660x580")
-        st_conn["param_win"] = win
-
-        bar = tk.Frame(win, bg=BG)
-        bar.pack(side="top", fill="x", padx=8, pady=6)
-        msg = tk.Label(win, text="", bg=BG, fg=DIM, anchor="w",
-                       font=("Microsoft YaHei", 9))
-        msg.pack(side="top", fill="x", padx=10, pady=(0, 4))
-        st_conn["param_msg_lbl"] = msg
-
-        body = tk.Frame(win, bg=BG)
-        body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        cv = tk.Canvas(body, bg=BG, highlightthickness=0)
-        vsb = tk.Scrollbar(body, orient="vertical", command=cv.yview)
-        inner = tk.Frame(cv, bg=BG)
-        cv.create_window((0, 0), window=inner, anchor="nw")
-        cv.configure(yscrollcommand=vsb.set)
-        cv.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
-
-        def wheel(ev):
-            cv.yview_scroll(int(-ev.delta / 120), "units")
-
-        cv.bind("<Enter>", lambda e: win.bind_all("<MouseWheel>", wheel))
-        cv.bind("<Leave>", lambda e: win.unbind_all("<MouseWheel>"))
-
-        def close_param_win():
-            st_conn["param_win"] = None
-            st_conn["param_rebuild_fn"] = None
-            st_conn["param_msg_lbl"] = None
-            try:
-                win.unbind_all("<MouseWheel>")
-            except Exception:
-                pass
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-        win.protocol("WM_DELETE_WINDOW", close_param_win)
-
-        def on_scale(name, v, lbl, dot):
-            v = float(v)
-            lbl.config(text=fmt_val(v, dot))
-            it = pm.by_name(name)
-            if it and abs(it["val"] - v) < 1e-12:
-                return                  # 只是重建面板时的 set()，不用发
-            st_conn["pend"][name] = (v, time.time())
-
-        def rebuild():
-            for w in inner.winfo_children():
-                w.destroy()
-            if not pm.items:
-                tk.Label(inner, text="还没有参数表。\n先连上车，再点上面的『读参数』。",
-                         bg=BG, fg=DIM, justify="left",
-                         font=("Microsoft YaHei", 10)).pack(anchor="w", pady=14, padx=6)
-                return
-            for it in pm.items:
-                if not it:
-                    continue
-                row = tk.Frame(inner, bg="#141b23")
-                row.pack(fill="x", pady=1)
-                tk.Label(row, text=it["name"], width=7, anchor="w", bg="#141b23",
-                         fg=ACC, font=("Consolas", 10, "bold")).pack(side="left", padx=(6, 0))
-                lbl = tk.Label(row, text=fmt_val(it["val"], it["dot"]), width=9,
-                               anchor="e", bg="#141b23", fg=FG,
-                               font=("Consolas", 10))
-                lbl.pack(side="right", padx=(0, 6))
-                span = max(it["max"] - it["min"], 1e-9)
-                res = max(span / 200.0, 10.0 ** (-int(it["dot"])))
-                sc = tk.Scale(row, from_=it["min"], to=it["max"], resolution=res,
-                              orient="horizontal", showvalue=0, length=380,
-                              bg="#141b23", fg=FG, troughcolor="#0a0f14",
-                              highlightthickness=0, sliderlength=14, bd=0,
-                              command=lambda v, n=it["name"], lb=lbl, d=it["dot"]:
-                                      on_scale(n, v, lb, d))
-                sc.pack(side="left", fill="x", expand=True, padx=6)
-                sc.set(it["val"])
-
-        def do_read():
-            pm.clear()
-            st_conn["pend"].clear()
-            send_param("?\n")
-            msg.config(text="正在读车端参数…", fg="#ffb74d")
-
-        def do_send_all():
-            items = [it for it in pm.items if it]
-            if not items:
-                msg.config(text="还没有参数表，先点『读参数』", fg="#ffb74d")
-                return
-            msg.config(text="正在下发 %d 个参数…" % len(items), fg="#ffb74d")
-
-            def step(i=0):
-                # 一个个发、隔 25ms：车上串口环形缓冲很小，一口气灌进去会丢命令
-                if i >= len(items):
-                    msg.config(text="已把 %d 个参数下发给车" % len(items), fg=ACC)
-                    return
-                it = items[i]
-                send_param("P%s=%s\n" % (it["name"], fmt_val(it["val"], it["dot"])))
-                root.after(25, lambda: step(i + 1))
-
-            step()
-
-        def do_save():
-            send_param("S\n")
-            msg.config(text="让车端立刻把参数存进 Flash…", fg="#ffb74d")
-
-        def do_reset():
-            send_param("R\n")
-            msg.config(text="已让车端恢复编译默认值…", fg="#ffb74d")
-
-        def do_snapshot():
-            p = pm.save_local(tag=True)
-            msg.config(text=("已存档：%s" % p) if p else "还没有参数可存", fg=ACC)
-
-        mkbtn(bar, "读参数", do_read, 8).pack(side="left", padx=3)
-        mkbtn(bar, "全部下发", do_send_all, 9).pack(side="left", padx=3)
-        mkbtn(bar, "立即存Flash", do_save, 11).pack(side="left", padx=3)
-        mkbtn(bar, "恢复默认", do_reset, 9).pack(side="left", padx=3)
-        mkbtn(bar, "存档快照", do_snapshot, 9).pack(side="left", padx=3)
-
-        st_conn["param_rebuild_fn"] = rebuild
-        rebuild()
-
-    for text, ch in (("停车 0", "0"), ("只视觉 1", "1"), ("闭环 5", "5")):
-        mkbtn(bottom, text, lambda c=ch: send(c), 9).pack(side="left", padx=3)
-    for text, ch in (("图 开/关", "v"), ("图源 IPM/RAW", "s"), ("分辨率", "g")):
-        mkbtn(bottom, text, lambda c=ch: send(c), 12).pack(side="left", padx=3)
-    def toggle_rec():
-        if st_conn["rec"]:
-            d = st_conn["rec"].finish()
-            st_conn["rec"] = None
-            rec_btn.config(text="录制 ●")
-            status_lbl.config(text="记录已保存：%s" % d, fg=ACC)
-            _log("记录保存到 " + d)
+        ui["conn_key"] = key
+        if kind == "on":
+            conn_dot.config(fg=GREEN)
+            set_text(conn_txt, text or "已连接")
+            conn_txt.config(fg=FGTXT)
+        elif kind == "connecting":
+            conn_dot.config(fg=ACC)
+            set_text(conn_txt, "连接中…")
+            conn_txt.config(fg=ACC)
+        elif kind == "retry":
+            conn_dot.config(fg=AMBER)
+            set_text(conn_txt, text or "链路中断，重连中…")
+            conn_txt.config(fg=AMBER)
+        elif kind == "demo":
+            conn_dot.config(fg=VIOLET)
+            set_text(conn_txt, text or "演示模式")
+            conn_txt.config(fg=VIOLET)
         else:
-            st_conn["rec"] = Recorder(rec_dir)
-            st_conn["rec_fid"] = -1
-            rec_btn.config(text="录制 ■")
+            conn_dot.config(fg=AMBER)
+            set_text(conn_txt, text or "未连接")
+            conn_txt.config(fg=DIM)
 
-    record_bar = tk.Frame(root, bg=BG)
-    record_bar.pack(side="bottom", fill="x", padx=8)
-    rec_btn = mkbtn(record_bar, "录制 ●", toggle_rec, 8)
-    rec_btn.pack(side="left", padx=3)
-    mkbtn(record_bar, "打开记录夹",
-          lambda: (os.startfile(rec_dir) if (os.name == "nt" and os.path.isdir(rec_dir)) else None),
-          11).pack(side="left", padx=3)
-    mkbtn(bottom, "存图", lambda: save_png(), 7).pack(side="left", padx=3)
-    mkbtn(bottom, "重发图", lambda: (send("V"), status_lbl.config(
-        text="已强制打开图像(V)", fg=ACC)), 8).pack(side="left", padx=3)
-    mkbtn(bottom, "诊断", lambda: show_diag(), 7).pack(side="left", padx=3)
-    mkbtn(bottom, "调参", open_param_win, 7).pack(side="left", padx=3)
+    # ================= 串口 =================
+    def send(ch):
+        if isinstance(ch, str):
+            data = ch.encode("ascii", "ignore")
+        else:
+            data = bytes(ch)
+        if ui["demo"]:
+            txt = data.decode("ascii", "ignore")
+            if txt[:1] in ("?", "P", "S", "L", "R"):
+                demo_param_command(txt)
+            return
+        link = ui["link"]
+        if link is None:
+            set_tip("还没连接：右上角选 COM 口 → 点『连接』（先给蓝牙配对）", "warn")
+            return
+        link.send(data)
 
-    photo = {"img": None}
-
-    # ---------- 连接 ----------
-    def close_conn(msg="未连接", preserve=False):
-        if not preserve:
-            st_conn["retry"] = None
-        if st_conn["rec"] and not preserve:
+    def close_link(silent=False):
+        link = ui["link"]
+        ui["link"] = None
+        if link is not None:
             try:
-                d = st_conn["rec"].finish()
-                _log("断开时保存记录: " + d)
+                link.close()
             except Exception:
                 pass
-            st_conn["rec"] = None
-            rec_btn.config(text="录制 ●")
-        p = st_conn["port_handle"]
-        if p:
+        if ui["fcsv"] is not None:
             try:
-                p.close()
+                ui["fcsv"].close()
             except Exception:
                 pass
-        if st_conn["fcsv"]:
-            try:
-                st_conn["fcsv"].close()
-            except Exception:
-                pass
-        st_conn.update(port_handle=None, fcsv=None, wr=None, port=None)
-        status_lbl.config(text=msg, fg="#ffb74d")
+        ui["fcsv"] = None
+        ui["wr"] = None
+        ui["connected"] = False
+        if not silent:
+            set_conn("off")
 
     def open_conn(port, baud_val, retry=False):
-        close_conn(preserve=retry)
-        try:
-            p = open_port(port, baud_val, timeout=0)
-        except Exception as e:
-            st_conn["msg"] = str(e)
-            status_lbl.config(text="连接失败：%s" % e, fg="#ff5252")
+        if not port or ui["opening"] is not None:
             return False
-        st_conn["port_handle"] = p
-        st_conn["port"] = port
-        st_conn["baud"] = baud_val
+        close_link(silent=True)
+        op = {"ok": None, "port": port, "baud": baud_val, "retry": retry,
+              "t0": time.monotonic()}
+        ui["opening"] = op
+        set_conn("connecting")
+        set_tip("正在打开 %s …（蓝牙虚拟串口一般要 1~2 秒，界面不会卡）" % port, "info")
+
+        def work():
+            try:
+                p = open_port(port, baud_val, timeout=0.03)
+            except Exception as e:
+                op.update(ok=False, err=str(e))
+                return
+            if ui["opening"] is not op:      # 等太久已经被放弃
+                try:
+                    p.close()
+                except Exception:
+                    pass
+                return
+            op.update(ok=True, handle=p)
+
+        threading.Thread(target=work, daemon=True, name="open").start()
+        return True
+
+    def poll_open():
+        op = ui["opening"]
+        if not op:
+            return
+        if op.get("ok") is None:
+            if time.monotonic() - op["t0"] > 10.0:
+                ui["opening"] = None
+                set_conn("off")
+                set_tip("打开串口超过 10 秒没反应：拔插蓝牙 / 关掉占用串口的软件再试", "err")
+            return
+        ui["opening"] = None
+        if not op["ok"]:
+            set_conn("off")
+            set_tip("连接失败：%s（串口被别的软件占用 / 没配对？）" % op.get("err", "未知错误"), "err")
+            if op["retry"]:
+                ui["retry_at"] = time.monotonic() + 2.5
+            return
+        try:
+            link = SerialLink(op["handle"])
+        except Exception as e:
+            set_tip("启动接收线程失败：%s" % e, "err")
+            return
+        ui.update(link=link, port=op["port"], baud=op["baud"], connected=True,
+                  last_rx=time.time(), image_base=st.images, retry_at=0.0,
+                  last_nudge=time.time(), ph_key=None)
         parser.__init__()
         st.expect = 0
         st.chunks.clear()
-        st.gray = None
-        st_conn["image_base"] = st.images
-        st_conn["retry"] = None
+
         if csv_path:
             try:
-                append = retry and os.path.isfile(csv_path) and os.path.getsize(csv_path)
-                st_conn["fcsv"] = open(csv_path, "a" if append else "w", newline="", encoding="utf-8")
-                st_conn["wr"] = csv.DictWriter(st_conn["fcsv"], fieldnames=CSV_COLS)
+                append = op["retry"] and os.path.isfile(csv_path) and os.path.getsize(csv_path)
+                ui["fcsv"] = open(csv_path, "a" if append else "w", newline="", encoding="utf-8")
+                ui["wr"] = csv.DictWriter(ui["fcsv"], fieldnames=CSV_COLS)
                 if not append:
-                    st_conn["wr"].writeheader()
+                    ui["wr"].writeheader()
             except OSError as e:
                 _log("CSV 打开失败: %r" % e)
-        status_lbl.config(text="已连接 %s @%d" % (port, baud_val), fg="#8fe388")
-        # x=全关 → b/v=老固件的开关 → B/V=新固件的幂等强制开
-        # （这样烧了旧固件也能用，烧了新固件更稳）
-        def init_command(ch):
-            if st_conn["port_handle"] is p:
-                send(bytes([ch]))
 
+        set_tip("已连接 %s @%d，正在让车开图…" % (op["port"], op["baud"]), "ok")
         for index, ch in enumerate(b"xbvBV"):
-            root.after(index * 120, init_command, ch)
-        st_conn["need_image_since"] = time.time() + 3.0
-        st_conn["last_rx"] = time.time()
-        _log("已连接 %s @%d" % (port, baud))
-        if retry and st_conn["rec"]:
-            st_conn["rec"].ev("串口已重新打开 " + port)
-        if record_on and not retry:
-            try:
-                st_conn["rec"] = Recorder(rec_dir)
-                st_conn["rec_fid"] = -1
-                rec_btn.config(text="录制 ■")
-                st_conn["rec"].ev("连接 %s @%d" % (port, baud))
-            except Exception as e:
-                _log("启动录制失败: %r" % (e,))
-        return True
+            root.after(index * 120, lambda c=ch: send(bytes([c])))
+
+        if ui["rec"] is not None:
+            ui["rec"].ev("串口重新打开 " + op["port"])
+        elif record_on and not op["retry"]:
+            start_rec()
+        _log("已连接 %s @%d" % (op["port"], op["baud"]))
 
     def do_connect():
         port = port_box.get().strip()
         if not port:
-            ports = list_ports()
-            port_box["values"] = ports
+            ports = ui["ports"]
             port = ports[0] if ports else ""
-        if not port:
-            status_lbl.config(text="没找到串口：先给蓝牙模块配对", fg="#ff5252")
-            return
+            if not port:
+                refresh_ports()
+                set_tip("还没选端口：点『刷新』或等扫描结果；蓝牙要先配对", "warn")
+                return
+            port_box.set(port)
         try:
             b = int(baud_box.get())
         except ValueError:
             b = 115200
         open_conn(port, b)
 
-    def do_scan():
-        ports = list_ports()
-        port_box["values"] = ports
-        if ports:
-            port_box.set(ports[0])
-            status_lbl.config(text="找到 %d 个串口" % len(ports), fg=ACC)
-        else:
-            status_lbl.config(text="没有串口（蓝牙没配对？）", fg="#ff5252")
+    def disconnect():
+        ui["retry_at"] = 0.0
+        ui["opening"] = None
+        close_link()
+        if ui["rec"] is not None:
+            stop_rec()
+        set_tip("已断开", "info")
+
+    def refresh_ports():
+        if ui["scanning_ports"]:
+            return
+        ui["scanning_ports"] = True
+
+        def work():
+            try:
+                ports = list_ports()
+            except Exception:
+                ports = []
+            ui["ports"] = ports
+            ui["ports_ready"] = True
+            ui["scanning_ports"] = False
+
+        threading.Thread(target=work, daemon=True, name="ports").start()
 
     def auto_connect():
-        """扫描放在后台线程里做：界面绝不卡住（这也是以前“断开就死”的原因）"""
-        if st_conn.get("scanning"):
+        if ui["scanning"]:
             return
-        ports = list_ports()[:8]
-        port_box["values"] = ports
-        if not ports:
-            status_lbl.config(text="没有串口：先在 Windows 蓝牙里配对模块", fg="#ff5252")
-            return
-        st_conn["scanning"] = True
-        st_conn["scan_result"] = None
-        status_lbl.config(text="正在后台扫描串口…", fg=ACC)
+        ui["scanning"] = True
+        set_tip("正在后台扫描串口（界面不会卡）…", "info")
         trials = [baud] if not auto else [115200, 460800, 230400]
 
         def worker():
+            try:
+                ports = list_ports()[:8]
+            except Exception:
+                ports = []
+            ui["ports"] = ports
+            ui["ports_ready"] = True
             found = None
             for bv in trials:
                 for port in ports:
@@ -1302,384 +1355,1138 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                         break
                 if found:
                     break
-            st_conn["scan_result"] = found or ("", 0)
+            ui["scan_result"] = found or ("", 0)
+            ui["scanning"] = False
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True, name="scan").start()
 
-    mkbtn(top, "连接", do_connect, 7).pack(side="left", padx=2)
-    mkbtn(top, "断开", lambda: close_conn(), 7).pack(side="left", padx=2)
-    mkbtn(top, "刷新", do_scan, 7).pack(side="left", padx=2)
-    mkbtn(top, "自动找", auto_connect, 8).pack(side="left", padx=2)
-
-    # ---------- 绘图 ----------
-    def build_rgb():
-        if st.gray is None:
-            return None
-        w, h, rgb = render_gray(st.gray, st.gw, st.gh, VW, VH)
-        if st.edges:
-            draw_edges(rgb, w, h, st.edges)
-        if st.vision:
-            draw_targets(rgb, w, h, st.vision["tgt"])
-        t = st.telem
-        if t:
-            x = int((94.0 + t["err"]) * VW / 188.0)
-            x = max(0, min(VW - 1, x))
-            for y in range(0, VH, 6):
-                for dy in range(3):
-                    o = ((y + dy) * VW + x) * 3
-                    if o + 2 < len(rgb):
-                        rgb[o], rgb[o + 1], rgb[o + 2] = 255, 0, 255
-        return w, h, rgb
-
-    def draw_image():
-        r = build_rgb()
-        if not r:
-            return
-        w, h, rgb = r
-        png = make_png(w, h, bytes(rgb))
-        photo["img"] = tk.PhotoImage(data=base64.b64encode(png))
-        canvas.delete("all")
-        canvas.create_image(0, 0, image=photo["img"], anchor="nw")
-        canvas.create_text(6, 6, anchor="nw", fill="#7f8", font=("Consolas", 9),
-                           text="%s %dx%d  #%d" % ("IPM" if st.src else "RAW", st.gw, st.gh, st.fid))
-
-    def draw_placeholder():
-        """没图的时候别留一块纯黑，直接把原因写在画布上"""
-        canvas.delete("all")
-        if not st_conn["port_handle"]:
-            msg = ("未连接\n\n1. 双击 一键启动图传.bat\n"
-                   "2. 或右上角选 COM 口 -> 点 连接")
-        elif parser.frames == 0:
-            msg = ("收到 %d 字节，但还没有一个完整帧\n\n"
-                   "· 波特率不对？（固件/模块/工具要一致）\n"
-                   "· 或设备没在发二进制帧（没烧新固件？）\n"
-                   "· 看下方文本输出有没有开机信息" % parser.bytes_in)
-        elif st.images == 0:
-            msg = ("已收到数值帧 %d 个，但没收到图像\n\n"
-                   "· 固件里图像没打开：点按钮 '图 开/关' 或发 v\n"
-                   "· 或图像帧被丢（坏帧 %d）" % (parser.frames, parser.bad))
-        else:
-            msg = "图像已收到但内容全黑：查摄像头/曝光，按 s 切 RAW 对比"
-        canvas.create_text(VW // 2, VH // 2, text=msg, fill="#ffb74d",
-                           justify="center", font=("Microsoft YaHei", 11))
-
-    def draw_wave():
-        wave.delete("all")
-        if not st.err_hist:
-            return
-        n = min(len(st.err_hist), 300)
-        errs = st.err_hist[-n:]
-        sts = st.steer_hist[-n:]
-        H, W = 96, VW
-        wave.create_line(0, H // 2, W, H // 2, fill="#243040")
-        for series, col in ((errs, "#4af"), (sts, "#f66")):
-            pts = []
-            for i, v in enumerate(series):
-                x = i * (W / max(1, n - 1))
-                y = H // 2 - max(-H // 2 + 2, min(H // 2 - 2, v * (H / 200.0)))
-                pts += [x, y]
-            if len(pts) >= 4:
-                wave.create_line(*pts, fill=col, width=1)
-        wave.create_text(4, 4, anchor="nw", fill="#889", font=("Consolas", 8),
-                         text="err(蓝)   steer*100(红)")
-
-    def draw_motor(num_lbl, bar, name, duty, target):
-        num_lbl.config(text="%s   占空比 %+5.1f%%   目标 %.2f"
-                       % (dir_text(duty), duty / 100.0, target))
-        bar.delete("all")
-        wbar = max(1, bar.winfo_width())
-        bar.create_rectangle(0, 0, wbar, 18, fill="#0a0f14", outline="")
-        frac = min(1.0, abs(duty) / 10000.0)
-        color = "#ff7043" if duty < 0 else ("#66bb6a" if abs(duty) > 100 else "#546e7a")
-        bar.create_rectangle(0, 2, int(wbar * frac), 16, fill=color, outline="")
-
-    def update_panel():
-        t = st.telem
-        if not t:
-            return
-        lane = LANE_NAMES[t["lane"]] if t["lane"] < len(LANE_NAMES) else str(t["lane"])
-        mode = MODE_NAMES[t["mode"]] if t["mode"] < len(MODE_NAMES) else str(t["mode"])
-        v = st.vision
-        tgt = ""
-        if v:
-            tgt = "  跟踪点 " + " ".join("(%d,%d)" % p for p in v["tgt"] if p[0] >= 0)
-        corner = t.get("rsv", 0)
-        if corner & 3:
-            tgt += "  %s %s" % ("L" if corner & 4 else "R", ("", "approach", "corner", "clear")[corner & 3])
-        if 'ring_state' in t:
-            phase = ('待机','确认','入环','环内','出环','冷却')[t['ring_state'] % 6]
-            side_name = {-1: "左", 0: "无", 1: "右"}
-            evidence = side_name.get(t["ring_evid"], "未知")
-            active_side = side_name.get(t["ring_side"], "未知")
-            tgt += (f"\n环岛候选 {evidence}  控制 {phase} / {active_side}"
-                    f"  {t['ring_ms']}ms  超时 {t['ring_fault']}")
-        else:
-            tgt += "\n环岛候选未收到扩展遥测"
-        vision_lbl.config(text=(
-            "误差 err  %8.2f px   滤波 err_f %8.2f\n"
-            "预瞄      %8.2f / %.2f\n"
-            "路段 %-6s 丢线 %-3s 有效 %-3s\n"
-            "转向 %+.2f   速度 %.2f   %s"
-        ) % (t["err"], t["err_f"], t["err1"], t["err2"], lane,
-             "是" if t["lost"] else "否", "是" if t["valid"] else "否",
-             t["steer"], t["speed"], tgt))
-
-        draw_motor(ml_l, mb_l, "L", t["duty_l"], t["wheel_l"])
-        draw_motor(ml_r, mb_r, "R", t["duty_r"], t["wheel_r"])
-
-        info_lbl.config(text="fps %2d   vis %4dus   age %4dms   模式 %s   %s"
-                        % (t["fps"], t["vis_us"], t["age10"] * 10, mode,
-                           "摄像头OK" if t["cam_ok"] else "摄像头异常"))
-
-        txt = parser.text.decode("ascii", "ignore").replace("\r", "")
-        last_text = [ln for ln in txt.split("\n") if ln.strip()][-1:] or [""]
-        diag_lbl.config(text="收字节 %d | 数值帧 %d | 坏帧 %d | 图像 %d 张\n文本: %s"
-                        % (parser.bytes_in, parser.frames, parser.bad, st.images,
-                           last_text[0][:60]))
-
-        if st_conn["msg"]:
-            tip.config(text=st_conn["msg"])
-            st_conn["msg"] = ""
-
-    def save_png(path=None):
-        r = build_rgb()
-        if not r:
-            status_lbl.config(text="还没有图像", fg="#ffb74d")
-            return
-        w, h, rgb = r
-        if path is None:
-            path = os.path.join(imgdir, "shot_%d.png" % int(time.time()))
-        write_png(path, w, h, rgb)
-        status_lbl.config(text="已存图 %s" % os.path.basename(path), fg=ACC)
-
-    def show_diag():
-        info = ("串口 %s @%d\n收到字节 %d\n完整帧 %d   坏帧 %d\n图像 %d 张   尺寸 %dx%d\n"
-                "固件文本(最后一行): %s") % (
-            st_conn["port"] or "未连接", st_conn["baud"], parser.bytes_in,
-            parser.frames, parser.bad, st.images, st.gw, st.gh,
-            (parser.text.decode("ascii", "ignore").strip().splitlines() or [""])[-1][:80])
-        tip.config(text=info.replace("\n", "  |  ")[:300])
-        print(info)
-
-    def on_key(ev):
-        k = ev.char.lower()
-        if k in ("b", "v", "g", "s", "x", "h", "0", "1", "2", "3", "4", "5", "c", "p", "o"):
-            send(k)
-        elif k == "r":
-            save_png()
-        elif k == "t":
-            open_param_win()
-
-    root.bind("<Key>", on_key)
-
-    def retry_link(reason):
-        port, bv = st_conn["port"], st_conn["baud"]
-        _log(reason)
-        if st_conn["rec"]:
-            st_conn["rec"].ev(reason)
-        close_conn(reason, preserve=True)
-        st_conn["retry"] = (port, bv, time.monotonic() + 1.0)
-
-    def _pump_once():
-        retry = st_conn.get("retry")
-        if retry and time.monotonic() >= retry[2]:
-            port, bv, _ = retry
-            if not open_conn(port, bv, retry=True):
-                st_conn["retry"] = (port, bv, time.monotonic() + 3.0)
-        p = st_conn["port_handle"]
-        if p and not demo:
-            try:
-                data = p.read(4096)
-            except Exception as e:
-                data = b""
-                retry_link("串口读取失败，正在重连: %s" % e)
-            if data:
-                st_conn["last_rx"] = time.time()
-                for ftype, body in parser.feed(data):
-                    if ftype == T_TELEM:
-                        t = parse_telem(body)
-                        if t:
-                            st.on_telem(t)
-                            if st_conn["rec"]:
-                                try:
-                                    st_conn["rec"].on_telem(t)
-                                except OSError as e:
-                                    st_conn["rec"].ev("遥测写入失败: %r" % e)
-                            wr = st_conn["wr"]
-                            if wr:
-                                row = dict(t)
-                                row["age_ms"] = t["age10"] * 10
-                                wr.writerow({k: row.get(k, "") for k in CSV_COLS})
-                                try:
-                                    st_conn["fcsv"].flush()
-                                except Exception:
-                                    pass
-                    elif ftype == T_IMG_HEAD:
-                        st.on_head(body)
-                    elif ftype == T_IMG_DATA:
-                        st.on_data(body)
-                    elif ftype == T_EDGE:
-                        st.on_edges(body)
-                    elif ftype == T_VISION:
-                        st.on_vision(body)
-
-        # ---- 在线调参：解析车端回话 + 把滑条改动去抖后下发 ----
-        pm = st_conn["params"]
-        for line in parser.take_lines():
-            if not pm.on_line(line):
-                continue
-            if line.startswith("@PEND"):
-                st_conn["param_rebuild"] = True
-            if (line.startswith("@SAVE") or line.startswith("@AUTOSAVE")) and "ok" in line:
-                pm.save_local(tag=True)      # 车端存进 Flash 的这一刻，电脑也留一张快照
-        pend = st_conn["pend"]
-        if pend and not st_conn["port_handle"]:
-            pend.clear()
-            st_conn["msg"] = "没连上车，这次参数改动没发出去"
-        if pend:
-            now_t = time.time()
-            for name, (val, ts) in list(pend.items()):
-                if now_t - ts < 0.25:        # 拖动时别一个格一个格地发，停 0.25 秒才发
-                    continue
-                del pend[name]
-                it = pm.by_name(name)
-                dot = it["dot"] if it else 2
-                send_param("P%s=%s\n" % (name, fmt_val(val, dot)))
-                if it:
-                    it["val"] = float(val)
-                pm.save_local()
-        fn = st_conn["param_rebuild_fn"]
-        if fn is not None:
-            if st_conn["param_rebuild"]:
-                st_conn["param_rebuild"] = False
-                try:
-                    fn()
-                except Exception as e:
-                    _log("调参面板重建失败: %r" % (e,))
-            lbl = st_conn["param_msg_lbl"]
-            if lbl is not None:
-                try:
-                    txt = "参数 %d 个 | %s | %s" % (
-                        len(pm.items),
-                        "车端已存 Flash" if pm.stored else "车端还没存 Flash",
-                        pm.last or "—")
-                    lbl.config(text=txt[:120])
-                except Exception:
-                    pass
-
-        now = time.time()
-
-        # 后台扫描的结果在这里落地（必须在主线程操作 Tk）
-        res = st_conn.get("scan_result")
+    def poll_scan():
+        res = ui["scan_result"]
         if res is not None:
-            st_conn["scan_result"] = None
-            st_conn["scanning"] = False
+            ui["scan_result"] = None
             rport, rbaud = res
             if rport:
                 port_box.set(rport)
                 baud_box.set(str(rbaud))
                 open_conn(rport, rbaud)
             else:
-                status_lbl.config(text="没扫到数据：检查波特率/接线，或手动选口", fg="#ff5252")
+                set_tip("没扫到数据：确认车在发、波特率三边一致，或手动选 COM 点『连接』", "err")
+        if ui["ports_ready"]:
+            ui["ports_ready"] = False
+            values = ui["ports"]
+            port_box["values"] = values
+            if values and not port_box.get():
+                port_box.set(values[0])
+            if not values:
+                set_tip("没找到串口：先在 Windows 蓝牙里配对模块（配对后会多一个 COM 口）", "warn")
 
-        if demo:
-            if now - st_conn["last_demo"] > 0.15:
-                st_conn["last_demo"] = now
-                demo_step(st, now)
-            st_conn["port_handle"] = st_conn["port_handle"] or "DEMO"
+    # ================= 在线调参 =================
+    def demo_param_command(txt):
+        """演示模式：不接车也能把调参面板点明白"""
+        cmd = txt.strip()
+        lines = []
+        if cmd == "?":
+            for i, (n, v, lo, hi, df, dot) in enumerate(DEMO_PARAMS):
+                lines.append("@P %d %s %s %s %s %s %d"
+                             % (i, n, fmt_val(v, dot), fmt_val(lo, dot),
+                                fmt_val(hi, dot), fmt_val(df, dot), dot))
+            lines.append("@PEND %d 0 1" % len(DEMO_PARAMS))
+        elif cmd.startswith("P") and "=" in cmd:
+            n, v = cmd[1:].split("=", 1)
+            it = pm.by_name(n)
+            if it:
+                try:
+                    it["val"] = float(v)
+                except ValueError:
+                    pass
+                lines.append("@OK %s %s" % (n, fmt_val(it["val"], it["dot"])))
+            else:
+                lines.append("@ERR unknown %s" % n)
+        elif cmd == "S":
+            lines.append("@SAVE ok %d" % len(pm.items))
+        elif cmd == "L":
+            lines.append("@LOAD ok")
+        elif cmd == "R":
+            for it in pm.items:
+                it["val"] = it["def"]
+            lines.append("@DEF ok")
+        for ln in lines:
+            pm.on_line(ln)
+        if any(x.startswith("@PEND") or x.startswith("@DEF") for x in lines):
+            ui["param_rebuild"] = True
+        if any(x.startswith("@SAVE") for x in lines):
+            pm.save_local(tag=True)
 
-        # 没有图像时把原因写画布上，别留黑屏
-        if st.images == 0 and not demo:
-            draw_placeholder()
+    def send_param(txt):
+        if ui["demo"]:
+            demo_param_command(txt)
+        else:
+            send(txt)
 
-        # 连上了却一直没图：每 4 秒幂等补发一次 V（不会把图像关掉）
-        if st_conn["port_handle"] and parser.frames > 0 and st.images == st_conn.get("image_base", 0):
-            if not st_conn["need_image_since"]:
-                st_conn["need_image_since"] = now + 3.0
-            elif now > st_conn["need_image_since"] and now - st_conn["last_nudge"] > 4.0:
-                st_conn["last_nudge"] = now
-                send("V")
-                status_lbl.config(text="只收到数值、没有图像：已自动重发 V", fg="#ffb74d")
-
-        # ---- 看门狗：链路静默就记录，超时就重连（卡死自愈）----
-        if st_conn["port_handle"] and not demo:
-            idle = now - st_conn["last_rx"]
-            if idle > 3.0:
-                status_lbl.config(text="链路静默 %.0f 秒（收到 %d 字节）…" % (idle, parser.bytes_in),
-                                  fg="#ff5252")
-            if idle > 8.0:
-                _log("链路静默 %.1fs，尝试重连（累计字节 %d）" % (idle, parser.bytes_in))
-                retry_link("链路静默，正在重连 " + st_conn["port"])
-
-        if now - st_conn["last_draw"] > 0.12:
-            st_conn["last_draw"] = now
-            update_panel()
-            draw_image()
-            draw_wave()
-            # 行车记录：每来一帧新图存一张（带叠加层），回放时能看清当时算法看到的画面
-            if st_conn["rec"] is not None and st.gray is not None and st.images != st_conn["rec_fid"]:
-                st_conn["rec_fid"] = st.images
-                r = build_rgb()
-                if r:
-                    st_conn["rec"].add(r[0], r[1], r[2], st.telem)
-        if st.gray is not None and now - st_conn["last_save"] > 10.0:
-            st_conn["last_save"] = now
+    def open_param_win():
+        win = ui["param_win"]
+        if win is not None:
             try:
-                save_png(os.path.join(imgdir, "auto_%d.png" % int(now)))
+                win.deiconify()
+                win.lift()
+                return
+            except Exception:
+                ui["param_win"] = None
+
+        win = tk.Toplevel(root)
+        win.title("在线调参 · 拖动即改，车上自动存 Flash")
+        win.configure(bg=PAGE)
+        win.geometry("%dx%d" % (z(720), z(600)))
+        win.minsize(z(560), z(420))
+        ui["param_win"] = win
+
+        bar = tk.Frame(win, bg=PAGE)
+        bar.pack(side="top", fill="x", padx=z(12), pady=(z(12), z(6)))
+
+        msg = tk.Label(win, text="", bg=PAGE, fg=DIM, anchor="w", font=(UI, 9))
+        msg.pack(side="top", fill="x", padx=z(14), pady=(0, z(6)))
+        ui["param_msg_lbl"] = msg
+
+        bodyf = tk.Frame(win, bg=PAGE)
+        bodyf.pack(fill="both", expand=True, padx=z(12), pady=(0, z(12)))
+        cv = tk.Canvas(bodyf, bg=PAGE, highlightthickness=0)
+        vsb = tk.Scrollbar(bodyf, orient="vertical", command=cv.yview)
+        inner = tk.Frame(cv, bg=PAGE)
+        cv.create_window((0, 0), window=inner, anchor="nw")
+        cv.configure(yscrollcommand=vsb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+
+        def wheel(ev):
+            cv.yview_scroll(int(-ev.delta / 120), "units")
+
+        cv.bind("<Enter>", lambda e: win.bind_all("<MouseWheel>", wheel))
+        cv.bind("<Leave>", lambda e: win.unbind_all("<MouseWheel>"))
+
+        def close_param_win():
+            ui["param_win"] = None
+            ui["param_rebuild_fn"] = None
+            ui["param_msg_lbl"] = None
+            try:
+                win.unbind_all("<MouseWheel>")
+            except Exception:
+                pass
+            try:
+                win.destroy()
             except Exception:
                 pass
 
-    def pump():
-        """任何异常都不能让刷新循环停掉（否则界面看起来就是“卡死”）"""
+        win.protocol("WM_DELETE_WINDOW", close_param_win)
+
+        def on_scale(name, v, lbl, dot):
+            v = float(v)
+            lbl.config(text=fmt_val(v, dot))
+            it = pm.by_name(name)
+            if it and abs(it["val"] - v) < 1e-12:
+                return                  # 只是重建面板时的 set()，不用发
+            ui["pend"][name] = (v, time.time())
+
+        def rebuild():
+            for w in inner.winfo_children():
+                w.destroy()
+            if not pm.items:
+                tk.Label(inner, text="还没有参数表。\n先连上车，再点上面的『读参数』。",
+                         bg=PAGE, fg=DIM, justify="left",
+                         font=(UI, 10)).pack(anchor="w", pady=z(20), padx=z(8))
+                return
+            for it in pm.items:
+                if not it:
+                    continue
+                row = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+                row.pack(fill="x", pady=z(2))
+                tk.Label(row, text=it["name"], width=9, anchor="w", bg=CARD,
+                         fg=ACC, font=(MONO, 10, "bold")).pack(side="left", padx=(z(10), 0), pady=z(4))
+                lbl = tk.Label(row, text=fmt_val(it["val"], it["dot"]), width=9,
+                               anchor="e", bg=CARD, fg=FGTXT, font=(MONO, 10))
+                lbl.pack(side="right", padx=(0, z(10)))
+                span = max(it["max"] - it["min"], 1e-9)
+                res = max(span / 200.0, 10.0 ** (-int(it["dot"])))
+                sc = tk.Scale(row, from_=it["min"], to=it["max"], resolution=res,
+                              orient="horizontal", showvalue=0, length=z(360),
+                              bg=CARD, fg=FGTXT, troughcolor="#0a1118",
+                              activebackground=ACC, highlightthickness=0,
+                              sliderlength=z(14), width=z(9), bd=0,
+                              font=(UI, 8),
+                              command=lambda v, n=it["name"], lb=lbl, d=it["dot"]:
+                                      on_scale(n, v, lb, d))
+                sc.pack(side="left", fill="x", expand=True, padx=z(8), pady=z(2))
+                sc.set(it["val"])
+
+        def do_read():
+            pm.clear()
+            ui["pend"].clear()
+            send_param("?\n")
+            msg.config(text="正在读车端参数…", fg=AMBER)
+
+        def do_send_all():
+            items = [it for it in pm.items if it]
+            if not items:
+                msg.config(text="还没有参数表，先点『读参数』", fg=AMBER)
+                return
+            msg.config(text="正在下发 %d 个参数…" % len(items), fg=AMBER)
+
+            def step(i=0):
+                if i >= len(items):
+                    msg.config(text="已把 %d 个参数下发给车" % len(items), fg=ACC)
+                    return
+                it = items[i]
+                send_param("P%s=%s\n" % (it["name"], fmt_val(it["val"], it["dot"])))
+                root.after(25, lambda: step(i + 1))
+
+            step()
+
+        def do_save():
+            send_param("S\n")
+            msg.config(text="让车端立刻把参数存进 Flash…", fg=AMBER)
+
+        def do_reset():
+            send_param("R\n")
+            msg.config(text="已让车端恢复编译默认值…", fg=AMBER)
+
+        def do_snapshot():
+            p = pm.save_local(tag=True)
+            msg.config(text=("已存档：%s" % p) if p else "还没有参数可存", fg=ACC)
+
+        for text, cmd, kind in (("读参数", do_read, "primary"), ("全部下发", do_send_all, "ghost"),
+                                ("立即存 Flash", do_save, "ghost"), ("恢复默认", do_reset, "ghost"),
+                                ("存档快照", do_snapshot, "ghost")):
+            button(bar, text, cmd, kind).pack(side="left", padx=(0, z(6)))
+
+        ui["param_rebuild_fn"] = rebuild
+        rebuild()
+
+    # ================= 录制 =================
+    def paint_rec(on):
+        if on:
+            restyle(rec_btn, "#3a1418", "#ffb3ad", "#4a1a1f")
+            set_text(rec_btn, "■ 录制中")
+        else:
+            restyle(rec_btn, "#1d2a36", "#ff8a80", "#263747")
+            set_text(rec_btn, "● 录制")
+
+    def start_rec():
+        if ui["rec"] is not None:
+            return
         try:
-            _pump_once()
+            ui["rec"] = Recorder(rec_dir)
+            ui["rec_fid"] = -1
+            ui["rec_t0"] = time.time()
+            ui["rec_n"] = 0
+            paint_rec(True)
+            if ui["link"] is not None:
+                ui["rec"].ev("连接 %s @%d" % (ui["port"], ui["baud"]))
+            set_tip("开始录制：%s" % os.path.basename(ui["rec"].dir), "ok")
+        except Exception as e:
+            _log("启动录制失败: %r" % (e,))
+            set_tip("开始录制失败：%s" % e, "err")
+
+    def stop_rec():
+        rec = ui["rec"]
+        ui["rec"] = None
+        paint_rec(False)
+        set_text(rec_info, "")
+        if rec is None:
+            return
+        d = rec.finish()
+        _log("记录保存到 " + d)
+        set_tip("记录已保存：%s（可直接打开 playback.html 回放）" % d, "ok")
+
+    def toggle_rec():
+        if ui["rec"] is not None:
+            stop_rec()
+        else:
+            start_rec()
+
+    def open_rec_dir():
+        target = rec_dir if os.path.isdir(rec_dir) else "."
+        try:
+            if os.name == "nt":
+                os.startfile(target)
+            else:
+                set_tip("记录目录：%s" % os.path.abspath(target), "info")
+        except Exception as e:
+            set_tip("打不开目录：%s（路径 %s）" % (e, target), "err")
+
+    # ================= 画面 =================
+    def zoom_factor():
+        gw = st.gw or 188
+        return max(1, int(round(z(VW) / float(gw))))
+
+    def draw_placeholder(force=False):
+        key = (ui["connected"], parser.frames > 0, st.images > 0, parser.bytes_in // 1024)
+        if not force and ui["ph_key"] == key:
+            return
+        ui["ph_key"] = key
+        canvas.delete("all")
+        photo["item"] = None
+        if not ui["connected"]:
+            head = "还没有连接"
+            lines = ("① 小车通电，蓝牙模块灯闪\n"
+                     "② 电脑蓝牙里配对（会出现一个 COM 口）\n"
+                     "③ 右上角选 COM 口 → 点『连接』")
+        elif parser.frames == 0:
+            head = "收到 %d 字节，但没有完整帧" % parser.bytes_in
+            lines = ("· 波特率不一致？（工具 / 固件 / 蓝牙模块要一样）\n"
+                     "· 车上没在发二进制帧（烧的是老固件？）\n"
+                     "· 串口被串口助手 / 逐飞助手占着？")
+        elif st.images == 0:
+            head = "数值帧在走，图像没来"
+            lines = ("· 车上图像没开：点底部『图像 开/关』或按 v\n"
+                     "· 坏帧 %d 个，链路可能不稳\n"
+                     "· 点『重发图』重新请求一次" % parser.bad)
+        else:
+            head = "图像全黑"
+            lines = ("· 摄像头没初始化 / 曝光太低\n"
+                     "· 按 s 切到 RAW 原图对比\n"
+                     "· 量一下摄像头供电")
+        canvas.create_text(z(VW) // 2, z(VH) // 2 - z(30), text=head, fill=AMBER,
+                           font=(UI, 12, "bold"), width=z(VW) - z(30), justify="center")
+        canvas.create_text(z(VW) // 2, z(VH) // 2 + z(36), text=lines, fill=DIM,
+                           font=(UI, 9), width=z(VW) - z(50), justify="left")
+
+    def refresh_image():
+        if st.gray is None:
+            return
+        t0 = time.perf_counter()
+        edges = st.edges if st.edges else None
+        tgt = st.vision["tgt"] if st.vision else None
+        err = st.telem["err"] if st.telem else None
+        rgb = compose_rgb(st.gray, st.gw, st.gh, edges, tgt, err)
+        k = zoom_factor()
+        try:
+            native = tk.PhotoImage(data=base64.b64encode(make_png(st.gw, st.gh, rgb)))
+            photo["img"] = native.zoom(k)
+        except tk.TclError as e:
+            _log("画面解码失败: %r" % (e,))
+            return
+        if photo["item"] is None:
+            canvas.delete("all")
+            photo["item"] = canvas.create_image(0, 0, anchor="nw", image=photo["img"])
+            ui["ph_key"] = None
+        else:
+            canvas.itemconfigure(photo["item"], image=photo["img"])
+        fps_img = len([x for x in ui["img_ts"] if time.time() - x < 3.0]) / 3.0
+        img_hint.config(text="%s · %d×%d · #%d · %.1f 帧/秒"
+                        % ("IPM" if st.src else "RAW", st.gw, st.gh, st.fid, fps_img))
+        ui["img_ms"].append((time.perf_counter() - t0) * 1000.0)
+        del ui["img_ms"][:-30]
+        if ui["rec"] is not None and st.images != ui["rec_fid"]:
+            ui["rec_fid"] = st.images
+            try:
+                ui["rec"].add(st.gw, st.gh, rgb, st.telem)
+            except Exception as e:
+                _log("录帧失败 %r" % (e,))
+
+    def save_png(path=None, quiet=False):
+        if st.gray is None:
+            set_tip("还没有图像可存", "warn")
+            return
+        edges = st.edges if st.edges else None
+        tgt = st.vision["tgt"] if st.vision else None
+        err = st.telem["err"] if st.telem else None
+        rgb = compose_rgb(st.gray, st.gw, st.gh, edges, tgt, err)
+        if path is None:
+            path = os.path.join(imgdir, "shot_%d.png" % int(time.time()))
+        try:
+            img = tk.PhotoImage(data=base64.b64encode(make_png(st.gw, st.gh, rgb)))
+            img.zoom(zoom_factor()).write(path, format="png")
+        except (tk.TclError, OSError) as e:
+            write_png(path, st.gw, st.gh, rgb)   # Tk 写不了就退回自己编码
+            _log("Tk 写图失败，已用内置编码: %r" % (e,))
+        if not quiet:
+            set_tip("已存图 %s（%d×%d）" % (os.path.basename(path), st.gw * zoom_factor(),
+                                         st.gh * zoom_factor()), "ok")
+
+    def nudge_image():
+        send("V")
+        set_tip("已让车强制打开图像（V）", "ok")
+
+    def show_diag():
+        info = ("串口 %s @%d | 收到字节 %d | 完整帧 %d | 坏帧 %d | 图像 %d 张 %dx%d | 文本 %s"
+                % (ui["port"] or "未连接", ui["baud"], parser.bytes_in, parser.frames,
+                   parser.bad, st.images, st.gw, st.gh,
+                   (parser.text.decode("ascii", "ignore").strip().splitlines() or [""])[-1][:60]))
+        print(info)
+        set_tip(info, "info")
+
+    # ================= 波形 =================
+    def draw_wave():
+        wave.delete("all")
+        W = wave.winfo_width()
+        H = wave.winfo_height()
+        if W <= 2:
+            W = z(VW)
+        if H <= 2:
+            H = z(112)
+        if not ui["err_hist"]:
+            wave.create_text(W // 2, H // 2, text="等待遥测…", fill=MUTED, font=(UI, 9))
+            return
+        errs = ui["err_hist"]
+        sts = ui["steer_hist"]
+        n = len(errs)
+        ph = (H - z(6)) // 2
+
+        def panel(top, data, color, name, mx_min, unit, fmt):
+            mx = max(mx_min, max(abs(v) for v in data) if data else 0.0)
+            step = 10.0 if unit == "px" else 0.1
+            mx = step * math.ceil(mx / step)
+            mid = top + ph // 2
+            wave.create_line(0, mid, W, mid, fill="#22303f")
+            for frac in (0.25, 0.75):
+                y = top + int(ph * frac)
+                wave.create_line(0, y, W, y, fill="#16222e")
+            wave.create_text(6, top + z(2), anchor="nw", text=name, fill=color,
+                             font=(MONO, 8))
+            wave.create_text(W - 6, top + z(2), anchor="ne",
+                             text=fmt % (data[-1] if data else 0.0), fill=color,
+                             font=(MONO, 9, "bold"))
+            wave.create_text(W - 6, mid + z(2), anchor="ne", text="±%g%s" % (mx, unit),
+                             fill=MUTED, font=(MONO, 8))
+            pts = []
+            for i, v in enumerate(data):
+                x = i * (W - 1) / max(1, n - 1)
+                y = mid - (v / mx) * (ph // 2 - z(5))
+                y = max(top + z(1), min(top + ph - z(1), y))
+                pts += [x, y]
+            if len(pts) >= 4:
+                wave.create_line(*pts, fill=color, width=1)
+
+        panel(0, errs, ACC, "横向误差 err", 40.0, "px", "%+.1f")
+        panel(ph + z(6), sts, AMBER, "转向 steer", 0.3, "", "%+.2f")
+
+    # ================= 数值面板 =================
+    def draw_motor(duty, target, widgets):
+        dir_lbl, bar, pct, tgt = widgets
+        if duty > 0:
+            dtext, dcol = "▲ 前进", GREEN
+        elif duty < 0:
+            dtext, dcol = "▼ 反转", RED
+        else:
+            dtext, dcol = "● 停", MUTED
+        set_text(dir_lbl, dtext)
+        dir_lbl.config(fg=dcol)
+        set_text(pct, "%+.1f%%" % (duty / 100.0))
+        set_text(tgt, "目标 %.2f" % target)
+        bar.delete("all")
+        W = bar.winfo_width()
+        H = bar.winfo_height()
+        if W <= 2:
+            W, H = z(240), z(10)
+        bar.create_rectangle(0, 0, W, H, fill="#0a1118", outline="")
+        frac = min(1.0, abs(duty) / 10000.0)
+        col = RED if duty < 0 else (GREEN if abs(duty) > 100 else "#41566b")
+        if frac > 0:
+            bar.create_rectangle(0, 0, max(2, int(W * frac)), H, fill=col, outline="")
+        for i in range(1, 10):
+            x = int(W * i / 10)
+            bar.create_line(x, 0, x, H, fill="#0e1720")
+
+    def update_panel():
+        now = time.time()
+        if ui["demo"]:
+            set_conn("demo", "演示模式 · 假数据")
+            set_text(link_lbl, "演示数据")
+        elif ui["connected"]:
+            set_conn("on", "已连接 %s · %s" % (ui["port"], ui["baud"]))
+            set_text(link_lbl, "链路 %.1f KB/s" % (ui["bw"] / 1024.0))
+        elif ui["opening"] is not None:
+            set_conn("connecting")
+            set_text(link_lbl, "链路 —")
+        elif ui["retry_at"]:
+            set_conn("retry")
+        else:
+            set_conn("off")
+            set_text(link_lbl, "链路 —")
+
+        if ui["rec"] is not None:
+            sec = int(now - ui["rec_t0"])
+            set_text(rec_info, "%02d:%02d · %d 帧" % (sec // 60, sec % 60, ui["rec"].n))
+
+        t = st.telem
+        if t is None:
+            set_text(num_hint, "等待遥测")
+            if ui["connected"]:
+                set_tip("已连上，但还没收到数值帧…", "warn")
+            return
+
+        lane = LANE_NAMES[t["lane"]] if t["lane"] < len(LANE_NAMES) else str(t["lane"])
+        mode = MODE_NAMES[t["mode"]] if t["mode"] < len(MODE_NAMES) else str(t["mode"])
+        set_text(num_hint, "lane %s" % lane)
+
+        err = t["err"]
+        ecol = ACC if abs(err) < 40 else (AMBER if abs(err) < 120 else RED)
+        tiles["err"].config(text="%+.1f" % err, fg=ecol)
+        tiles["steer"].config(text="%+.2f" % t["steer"],
+                              fg=GREEN if t["steer"] >= 0 else AMBER)
+        tiles["speed"].config(text="%.2f" % t["speed"])
+        tiles["fps"].config(text="%d" % t["fps"])
+
+        set_text(detail1, "预瞄 %+.1f / %+.1f     滤波 %+.1f     路段 %s"
+                 % (t["err1"], t["err2"], t["err_f"], lane))
+        hist = ui["err_hist"]
+        avg_err = (sum(abs(v) for v in hist) / len(hist)) if hist else 0.0
+        max_err = max((abs(v) for v in hist), default=0.0)
+        csv_on = "开" if ui["wr"] is not None else "关"
+        set_text(detail2, "丢线 %s · 有效 %s · 平均 %.1f / 最大 %.1f px · CSV %s"
+                 % ("是" if t["lost"] else "否", "是" if t["valid"] else "否",
+                    avg_err, max_err, csv_on))
+
+        draw_motor(t["duty_l"], t["wheel_l"], motor_rows["左轮"])
+        draw_motor(t["duty_r"], t["wheel_r"], motor_rows["右轮"])
+
+        set_text(chips["模式"], mode)
+        chips["模式"].config(fg=ACC)
+        set_text(chips["摄像头"], "正常" if t["cam_ok"] else "异常")
+        chips["摄像头"].config(fg=GREEN if t["cam_ok"] else RED)
+        age = t["age10"] * 10
+        set_text(chips["帧龄"], "%d ms" % age)
+        chips["帧龄"].config(fg=GREEN if age < 150 else (AMBER if age < 400 else RED))
+        set_text(chips["视觉耗时"], "%.1f ms" % (t["vis_us"] / 1000.0))
+
+        if "ring_state" in t:
+            phase = ("待机", "确认", "入环", "环内", "出环", "冷却")[t["ring_state"] % 6]
+            side = {-1: "左", 0: "无", 1: "右"}.get(t["ring_side"], "?")
+            set_text(chips["环岛"], "%s/%s %dms" % (phase, side, t["ring_ms"]))
+            chips["环岛"].config(fg=ACC if t["ring_state"] else DIM)
+        else:
+            set_text(chips["环岛"], "未启用（老遥测）")
+            chips["环岛"].config(fg=MUTED)
+
+        corner = t.get("rsv", 0)
+        if corner & 3:
+            set_text(chips["直角弯"], "%s %s" % ("左" if corner & 4 else "右",
+                                               ("接近", "转向", "已过")[(corner & 3) - 1]))
+            chips["直角弯"].config(fg=AMBER)
+        else:
+            set_text(chips["直角弯"], "空闲")
+            chips["直角弯"].config(fg=MUTED)
+
+        # 工具按钮上直接写出车端当前状态，不用去猜
+        fresh_img = (now - ui["last_img_t"]) < 2.5 and st.images > 0
+        set_text(img_btn, ("图像 开  v" if fresh_img else "图像 关  v"))
+        restyle(img_btn, "#173225" if fresh_img else "#18222e",
+                "#8ff0b8" if fresh_img else FGTXT, "#1f4433" if fresh_img else "#22303f")
+        set_text(src_btn, "图源 %s  s" % ("IPM" if st.src else "RAW"))
+        if st.gw:
+            set_text(res_btn, "分辨率 %d×%d  g" % (st.gw, st.gh))
+
+        active = str(t["mode"])
+        for ch, b in mode_btns.items():
+            on = (active == ch)
+            restyle(b, ACC if on else "#18222e", "#04121b" if on else FGTXT,
+                    "#6fd0ff" if on else "#22303f")
+
+    # ================= 帮助 =================
+    def show_help():
+        win = tk.Toplevel(root)
+        win.title("帮助 · 快捷键与面板说明")
+        win.configure(bg=PAGE)
+        win.geometry("%dx%d" % (z(580), z(620)))
+        win.minsize(z(460), z(420))
+        txt = tk.Text(win, bg=CARD, fg=FGTXT, relief="flat", bd=0, wrap="word",
+                      font=(UI, 10), padx=z(14), pady=z(12), insertbackground=FGTXT,
+                      highlightthickness=0)
+        txt.pack(fill="both", expand=True, padx=z(10), pady=(z(10), z(6)))
+        txt.tag_configure("h", foreground=ACC, font=(UI, 11, "bold"),
+                          spacing1=z(10), spacing3=z(3))
+        txt.tag_configure("k", foreground=AMBER, font=(MONO, 10))
+        txt.tag_configure("d", foreground=MUTED)
+        content = [
+            ("h", "三步连上\n"),
+            ("", "1. 小车通电，蓝牙模块灯闪；电脑蓝牙里配对，设备管理器会多一个 COM 口。\n"
+                 "2. 右上角选这个 COM 口（波特率和固件、模块三边一致），点『连接』。\n"
+                 "3. 连上后会自动发 x/b/v：打开二进制链路和图像。画面不出来时看画面中间那几行提示。\n"),
+            ("h", "快捷键\n"),
+            ("k", "0 / 1 / 5    "), ("", "停车 / 只视觉（不开电机）/ 闭环跑车\n"),
+            ("k", "v            "), ("", "图像开/关\n"),
+            ("k", "s            "), ("", "图源 IPM（逆透视）⇄ RAW（原始摄像头）\n"),
+            ("k", "g            "), ("", "分辨率 94×60 ⇄ 188×120\n"),
+            ("k", "r            "), ("", "把当前画面存成 PNG（在 bt_img\\ 里）\n"),
+            ("k", "t            "), ("", "打开在线调参（拖动滑条即改，车上自动存 Flash）\n"),
+            ("k", "F1           "), ("", "这个帮助\n"),
+            ("h", "画面图例\n"),
+            ("", "绿线=左边界   红线=右边界   黄线=中线\n"
+                 "青十字=跟踪点   紫竖线=当前误差位置（画面中点是 0）\n"),
+            ("h", "面板说明\n"),
+            ("", "实时数值：err（横向误差 px，正=偏右）、steer（转向量）、speed（速度指令）、fps（画面帧率）。\n"
+                 "电机输出：占空比（名义转速）+ 前进/反转/停 + 差速混控后的目标轮速。\n"
+                 "状态：模式、摄像头、帧龄（涨=主循环被卡）、视觉耗时、环岛相位、直角弯。\n"),
+            ("h", "卡住 / 黑屏怎么办\n"),
+            ("", "· 串口读写都在后台线程，蓝牙掉线不会把窗口卡死；断链会自己重连，进度看顶部状态。\n"
+                 "· 画面一直黑：先按 s 切 RAW，再看『诊断』里的帧计数。\n"
+                 "· 窗口真的不动：看 bt_monitor.log 最后几行，把日志发出来。\n"),
+            ("d", "\n蓝牙 115200 下大约 4~5 帧/秒；想更流畅就两边都改 460800（见 docs/10）。"),
+        ]
+        for tag, s in content:
+            txt.insert("end", s, tag)
+        txt.config(state="disabled")
+        tk.Button(win, text="关闭", command=win.destroy, bg="#18222e", fg=FGTXT,
+                  relief="flat", bd=0, highlightthickness=0, padx=z(18), pady=z(6),
+                  font=(UI, 10), cursor="hand2").pack(pady=(0, z(10)))
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.transient(root)
+        return win
+
+    def on_key(ev):
+        try:
+            cls = root.focus_get().winfo_class() if root.focus_get() else ""
+        except Exception:
+            cls = ""
+        if cls in ("Entry", "TEntry", "TCombobox", "Spinbox", "Scale", "TScale", "Text"):
+            return
+        if ev.keysym == "F1":
+            show_help()
+            return
+        k = (ev.char or "").lower()
+        if k in ("b", "v", "g", "s", "x", "0", "1", "2", "3", "4", "5", "c", "p", "o"):
+            send(k)
+        elif k == "r":
+            save_png()
+        elif k == "t":
+            open_param_win()
+        elif k in ("?", "h"):
+            show_help()
+
+    # ================= 收数据 / 刷新循环 =================
+    def handle_frame(ftype, body):
+        if ftype == T_TELEM:
+            t = parse_telem(body)
+            if not t:
+                return
+            st.on_telem(t)
+            ui["err_hist"].append(t["err"])
+            ui["steer_hist"].append(t["steer"])
+            del ui["err_hist"][:-240]
+            del ui["steer_hist"][:-240]
+            if ui["rec"] is not None:
+                try:
+                    ui["rec"].on_telem(t)
+                except Exception as e:
+                    _log("遥测记录失败: %r" % (e,))
+            wr = ui["wr"]
+            if wr is not None:
+                row = dict(t)
+                row["age_ms"] = t["age10"] * 10
+                try:
+                    wr.writerow({k: row.get(k, "") for k in CSV_COLS})
+                    ui["fcsv"].flush()
+                except Exception as e:
+                    _log("CSV 写入失败: %r" % (e,))
+        elif ftype == T_IMG_HEAD:
+            st.on_head(body)
+        elif ftype == T_IMG_DATA:
+            st.on_data(body)
+        elif ftype == T_EDGE:
+            st.on_edges(body)
+            ui["seq"] += 1
+        elif ftype == T_VISION:
+            st.on_vision(body)
+            ui["seq"] += 1
+
+    def drain_rx():
+        link = ui["link"]
+        if link is None:
+            return
+        if link.err is not None:
+            on_link_lost("串口读取失败：%s" % link.err)
+            return
+        prev_images = st.images
+        got = 0
+        while got < 64:
+            try:
+                data = link.rx.get_nowait()
+            except queue.Empty:
+                break
+            got += 1
+            ui["last_rx"] = time.time()
+            ui["rx_bytes"] += len(data)
+            for ftype, body in parser.feed(data):
+                handle_frame(ftype, body)
+        if st.images != prev_images:
+            now = time.time()
+            ui["last_img_t"] = now
+            ui["img_ts"].append(now)
+            del ui["img_ts"][:-20]
+        for line in parser.take_lines():
+            if pm.on_line(line):
+                if line.startswith("@PEND"):
+                    ui["param_rebuild"] = True
+                if (line.startswith("@SAVE") or line.startswith("@AUTOSAVE")) and "ok" in line:
+                    pm.save_local(tag=True)
+
+    def flush_params():
+        pend = ui["pend"]
+        if pend and ui["link"] is None and not ui["demo"]:
+            pend.clear()
+            set_tip("没连上车，这次参数改动没发出去", "warn")
+        if not pend:
+            fn = ui["param_rebuild_fn"]
+            if fn is not None and ui["param_rebuild"]:
+                ui["param_rebuild"] = False
+                try:
+                    fn()
+                except Exception as e:
+                    _log("调参面板重建失败: %r" % (e,))
+            return
+        now = time.time()
+        for name, (val, ts) in list(pend.items()):
+            if now - ts < 0.3:
+                continue
+            del pend[name]
+            it = pm.by_name(name)
+            dot = it["dot"] if it else 2
+            send_param("P%s=%s\n" % (name, fmt_val(val, dot)))
+            if it:
+                it["val"] = float(val)
+            if now - ui["last_param_save"] > 2.0:
+                ui["last_param_save"] = now
+                pm.save_local()
+        fn = ui["param_rebuild_fn"]
+        if fn is not None:
+            if ui["param_rebuild"]:
+                ui["param_rebuild"] = False
+                try:
+                    fn()
+                except Exception as e:
+                    _log("调参面板重建失败: %r" % (e,))
+            lbl = ui["param_msg_lbl"]
+            if lbl is not None:
+                try:
+                    set_text(lbl, "参数 %d 个 · %s · %s"
+                             % (len(pm.items),
+                                "车端已存 Flash" if pm.stored else "车端还没存 Flash",
+                                pm.last or "—"))
+                except Exception:
+                    pass
+
+    def on_link_lost(msg):
+        if ui["link"] is None:
+            return
+        _log(msg)
+        if ui["rec"] is not None:
+            ui["rec"].ev(msg)
+        close_link(silent=True)
+        set_conn("retry")
+        set_tip("%s；1 秒后自动重连（界面照常可用）" % msg, "warn")
+        ui["retry_at"] = time.monotonic() + 1.0
+
+    def pump_once():
+        now = time.time()
+        poll_open()
+        poll_scan()
+        drain_rx()
+        flush_params()
+
+        if now - ui["bw_t"] > 0.5:
+            dt = now - ui["bw_t"]
+            if dt > 0 and ui["bw_t"]:
+                ui["bw"] = (ui["rx_bytes"] - ui["bw_b"]) / dt
+            ui["bw_t"] = now
+            ui["bw_b"] = ui["rx_bytes"]
+
+        if ui["retry_at"] and time.monotonic() >= ui["retry_at"] and ui["opening"] is None:
+            ui["retry_at"] = 0.0
+            open_conn(ui["port"], ui["baud"], retry=True)
+
+        if ui["demo"] and now - ui["last_demo"] > 0.1:
+            ui["last_demo"] = now
+            demo_step(st, now)
+            ui["last_img_t"] = now
+            ui["img_ts"].append(now)
+            del ui["img_ts"][:-20]
+            if st.telem:
+                ui["err_hist"].append(st.telem["err"])
+                ui["steer_hist"].append(st.telem["steer"])
+                del ui["err_hist"][:-240]
+                del ui["steer_hist"][:-240]
+
+        if (st.gray is not None and (st.images, ui["seq"]) != ui["draw_key"]
+                and now - ui["last_draw"] > 0.04):
+            ui["last_draw"] = now
+            ui["draw_key"] = (st.images, ui["seq"])
+            refresh_image()
+        elif photo["item"] is None and not ui["demo"]:
+            draw_placeholder()
+
+        if now - ui["last_panel"] > 0.15:
+            ui["last_panel"] = now
+            update_panel()
+            draw_wave()
+            if st.gray is not None and now - ui["last_save"] > 10.0 and not demo:
+                ui["last_save"] = now
+                try:
+                    save_png(os.path.join(imgdir, "auto_%d.png" % int(now)), quiet=True)
+                except Exception:
+                    pass
+
+        # 链路自愈：静默 3 秒提示，8 秒重连
+        if ui["link"] is not None:
+            idle = now - ui["last_rx"]
+            if idle > 3.0:
+                set_tip("链路静默 %.0f 秒（共收到 %d 字节），正在等数据…"
+                        % (idle, ui["rx_bytes"]), "warn")
+            if idle > 8.0:
+                on_link_lost("链路静默 %.0f 秒" % idle)
+            # 只收到数值、一直没有图：每 4 秒幂等补一次 V
+            elif parser.frames > 0 and st.images <= ui["image_base"]:
+                if now - ui["last_nudge"] > 4.0:
+                    ui["last_nudge"] = now
+                    send("V")
+                    set_tip("只收到数值、没有图像：已自动重发 V", "warn")
+
+    def pump():
+        try:
+            pump_once()
         except Exception as e:
             _log("刷新异常: %r" % (e,))
-            status_lbl.config(text="刷新异常，已自动恢复：%s" % e, fg="#ff5252")
+            try:
+                set_tip("界面刷新异常，已自动恢复：%s" % e, "err")
+            except Exception:
+                pass
         finally:
-            root.after(20, pump)
+            if ui["alive"]:
+                root.after(20, pump)
 
-    root.protocol("WM_DELETE_WINDOW", lambda: (close_conn(), root.destroy()))
+    def on_close():
+        ui["alive"] = False
+        close_link(silent=True)
+        rec = ui["rec"]
+        ui["rec"] = None
+        if rec is not None:
+            try:
+                rec.finish()
+            except Exception:
+                pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    # ================= 顶部：品牌 + 连接 =================
+    header = tk.Frame(root, bg=PAGE)
+    header.pack(side="top", fill="x", padx=z(16), pady=(z(12), z(8)))
+
+    brand = tk.Frame(header, bg=PAGE)
+    brand.pack(side="left")
+    label(brand, "VisionTrack", size=17, bold=True).pack(anchor="w")
+    label(brand, "蓝牙图传调试台", fg=MUTED, size=9).pack(anchor="w", pady=(z(1), 0))
+
+    ctl = tk.Frame(header, bg=PAGE)
+    ctl.pack(side="right")
+    conn_box = tk.Frame(ctl, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    conn_box.pack(side="left", padx=(0, z(8)))
+    conn_dot = tk.Label(conn_box, text="●", fg=AMBER, bg=CARD, font=(UI, 11))
+    conn_dot.pack(side="left", padx=(z(10), z(4)), pady=z(5))
+    conn_txt = tk.Label(conn_box, text="未连接", fg=DIM, bg=CARD, font=(UI, 10))
+    conn_txt.pack(side="left", padx=(0, z(12)), pady=z(5))
+
+    tk.Label(ctl, text="端口", bg=PAGE, fg=MUTED, font=(UI, 9)).pack(side="left", padx=(0, z(4)))
+    port_box = ttk.Combobox(ctl, width=7, values=[], state="readonly", style="Dark.TCombobox")
+    port_box.pack(side="left", padx=(0, z(6)))
+    tk.Label(ctl, text="波特率", bg=PAGE, fg=MUTED, font=(UI, 9)).pack(side="left", padx=(0, z(4)))
+    baud_box = ttk.Combobox(ctl, width=7, values=["115200", "230400", "460800"],
+                            state="readonly", style="Dark.TCombobox")
+    baud_box.set(str(baud))
+    baud_box.pack(side="left", padx=(0, z(8)))
+
+    button(ctl, "自动找", lambda: auto_connect()).pack(side="left", padx=(0, z(4)))
+    button(ctl, "连接", lambda: do_connect(), "primary").pack(side="left", padx=(0, z(4)))
+    button(ctl, "断开", lambda: disconnect()).pack(side="left")
+
+    # ================= 底部：工具条 + 提示 =================
+    foot = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    foot.pack(side="bottom", fill="x", padx=z(16), pady=(z(10), z(12)))
+
+    frow = tk.Frame(foot, bg=CARD)
+    frow.pack(fill="x", padx=z(12), pady=(z(8), z(6)))
+
+    def group(title):
+        if frow.winfo_children():
+            tk.Frame(frow, bg=BORDER, width=1).pack(side="left", fill="y", padx=z(10), pady=z(2))
+        g = tk.Frame(frow, bg=CARD)
+        g.pack(side="left")
+        label(g, title, fg=MUTED, size=9).pack(side="left", padx=(0, z(6)))
+        return g
+
+    g_mode = group("模式")
+    mode_btns = {}
+    for text, ch in (("停车", "0"), ("只视觉", "1"), ("闭环", "5")):
+        b = button(g_mode, "%s %s" % (text, ch), lambda c=ch: send(c))
+        b.pack(side="left", padx=(0, z(4)))
+        mode_btns[ch] = b
+
+    g_img = group("图像")
+    img_btn = button(g_img, "图像 开/关  v", lambda: send("v"))
+    img_btn.pack(side="left", padx=(0, z(4)))
+    src_btn = button(g_img, "图源 IPM  s", lambda: send("s"))
+    src_btn.pack(side="left", padx=(0, z(4)))
+    res_btn = button(g_img, "分辨率 188×120  g", lambda: send("g"))
+    res_btn.pack(side="left", padx=(0, z(4)))
+
+    rec_box = tk.Frame(frow, bg=CARD)
+    rec_box.pack(side="right")
+    rec_btn = button(rec_box, "● 录制", lambda: toggle_rec(), "rec")
+    rec_btn.pack(side="left")
+    rec_info = tk.Label(rec_box, text="", bg=CARD, fg=MUTED, font=(MONO, 9),
+                        width=12, anchor="e")
+    rec_info.pack(side="left", padx=(z(8), 0))
+    link_lbl = tk.Label(frow, text="链路 —", bg=CARD, fg=MUTED, font=(MONO, 9),
+                        width=13, anchor="w")
+    link_lbl.pack(side="right", padx=(0, z(18)))
+
+    trow = tk.Frame(foot, bg=CARD)
+    trow.pack(fill="x", padx=z(12), pady=(0, z(8)))
+    tip = tk.Label(trow, text="", bg=CARD, fg=DIM, font=(UI, 9), anchor="w")
+    tip.pack(side="left", fill="x", expand=True)
+    tk.Label(trow, text="F1 帮助 · 0 停车 · 1 只视觉 · 5 闭环 · v 图像 · s 图源 · g 分辨率 · r 存图",
+             bg=CARD, fg=MUTED, font=(UI, 8)).pack(side="right")
+
+    # ================= 主体 =================
+    body = tk.Frame(root, bg=PAGE)
+    body.pack(side="top", fill="both", expand=True, padx=z(16))
+    body.grid_columnconfigure(0, weight=0)
+    body.grid_columnconfigure(1, weight=1)
+    body.grid_rowconfigure(0, weight=1)
+
+    left = tk.Frame(body, bg=PAGE)
+    left.grid(row=0, column=0, sticky="nsew", padx=(0, z(12)))
+    right = tk.Frame(body, bg=PAGE)
+    right.grid(row=0, column=1, sticky="nsew")
+
+    img_card, img_body, img_hint = card(left, "画面", "等待数据")
+    img_hint.config(width=34, anchor="e")
+    img_card.pack(fill="x")
+    canvas = tk.Canvas(img_body, width=z(VW), height=z(VH), bg="#000000",
+                       highlightthickness=0, bd=0)
+    canvas.pack()
+
+    legend = tk.Frame(img_body, bg=CARD)
+    legend.pack(fill="x", pady=(z(8), 0))
+    for txt, col in (("● 左边界", "#00ff00"), ("● 右边界", "#ff3c3c"),
+                     ("● 中线", "#ffc800"), ("＋ 跟踪点", "#00ffff"),
+                     ("┃ 误差线", "#ff00ff")):
+        label(legend, txt, fg=col, size=8).pack(side="left", padx=(0, z(10)))
+
+    wave_card, wave_body, wave_hint = card(left, "波形", "err / steer")
+    wave_card.pack(fill="both", expand=True, pady=(z(12), 0))
+    wave = tk.Canvas(wave_body, height=z(112), bg=CARD2, highlightthickness=0, bd=0)
+    wave.pack(fill="both", expand=True)
+
+    num_card, num_body, num_hint = card(right, "实时数值", "等待遥测")
+    num_hint.config(width=10, anchor="e")
+    num_card.pack(fill="x")
+
+    tiles = {}
+    tgrid = tk.Frame(num_body, bg=CARD)
+    tgrid.pack(fill="x")
+    for i, (key, title, unit, color) in enumerate((
+            ("err", "横向误差", "px", ACC),
+            ("steer", "转向量", "", AMBER),
+            ("speed", "速度指令", "", GREEN),
+            ("fps", "画面帧率", "fps", VIOLET))):
+        t = tk.Frame(tgrid, bg=CARD2, highlightbackground=BORDER, highlightthickness=1)
+        t.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else z(8), 0))
+        tgrid.grid_columnconfigure(i, weight=1)
+        label(t, title, fg=MUTED, size=9, bg=CARD2).pack(anchor="w", padx=z(10), pady=(z(7), 0))
+        row = tk.Frame(t, bg=CARD2)
+        row.pack(anchor="w", padx=z(10), pady=(0, z(7)))
+        val = tk.Label(row, text="--", bg=CARD2, fg=color, font=(MONO, 19, "bold"),
+                       width=7, anchor="w")
+        val.pack(side="left")
+        if unit:
+            label(row, unit, fg=MUTED, size=9, bg=CARD2).pack(side="left", padx=(z(3), 0), pady=(z(8), 0))
+        tiles[key] = val
+
+    detail1 = tk.Label(num_body, text="", bg=CARD, fg=DIM, font=(MONO, 9), anchor="w")
+    detail1.pack(fill="x", pady=(z(10), 0))
+    detail2 = tk.Label(num_body, text="", bg=CARD, fg=MUTED, font=(UI, 9), anchor="w")
+    detail2.pack(fill="x", pady=(z(3), 0))
+
+    mot_card, mot_body, mot_hint = card(right, "电机输出", "占空比 / 目标轮速")
+    mot_card.pack(fill="x", pady=(z(12), 0))
+    motor_rows = {}
+    for name, color in (("左轮", ACC), ("右轮", AMBER)):
+        row = tk.Frame(mot_body, bg=CARD)
+        row.pack(fill="x", pady=z(4))
+        label(row, name, fg=DIM, size=9).pack(side="left", padx=(0, z(8)))
+        dir_lbl = tk.Label(row, text="—", fg=DIM, bg=CARD, width=6, anchor="w", font=(UI, 9))
+        dir_lbl.pack(side="left")
+        bar = tk.Canvas(row, height=z(10), bg=CARD, highlightthickness=0, bd=0)
+        bar.pack(side="left", fill="x", expand=True, padx=z(8))
+        pct = tk.Label(row, text="--", fg=color, bg=CARD, font=(MONO, 11, "bold"),
+                       anchor="e", width=8)
+        pct.pack(side="left")
+        tgt = tk.Label(row, text="", fg=MUTED, bg=CARD, font=(MONO, 9), anchor="e", width=10)
+        tgt.pack(side="left", padx=(0, z(2)))
+        motor_rows[name] = (dir_lbl, bar, pct, tgt)
+
+    stat_card, stat_body, _ = card(right, "状态", "")
+    stat_card.pack(fill="x", pady=(z(12), 0))
+    chips = {}
+    sgrid = tk.Frame(stat_body, bg=CARD)
+    sgrid.pack(fill="x")
+    for i, key in enumerate(("模式", "摄像头", "帧龄", "视觉耗时", "环岛", "直角弯")):
+        r, c = divmod(i, 3)
+        cell = tk.Frame(sgrid, bg=CARD)
+        cell.grid(row=r, column=c, sticky="w", padx=(0, z(20)), pady=z(4))
+        sgrid.grid_columnconfigure(c, weight=1)
+        label(cell, key, fg=MUTED, size=9).pack(side="left", padx=(0, z(6)))
+        v = tk.Label(cell, text="—", bg=CARD, fg=FGTXT, font=(UI, 9, "bold"),
+                     width=12, anchor="w")
+        v.pack(side="left")
+        chips[key] = v
+
+    tool_card, tool_body, _ = card(right, "工具", "")
+    tool_card.pack(fill="x", pady=(z(12), 0))
+    tool_grid = tk.Frame(tool_body, bg=CARD)
+    tool_grid.pack(fill="x")
+    for i, (text, cmd) in enumerate((("存图  r", save_png), ("重发图  V", nudge_image),
+                                     ("诊断", show_diag), ("调参  t", open_param_win),
+                                     ("记录夹", open_rec_dir), ("帮助  F1", show_help))):
+        r, c = divmod(i, 3)
+        b = button(tool_grid, text, cmd)
+        b.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else z(6), 0), pady=z(3))
+        tool_grid.grid_columnconfigure(c, weight=1)
+
+    # ================= 启动 =================
+    if demo:
+        set_tip("演示模式：画面和数值都是假的，按钮/图例/调参窗口可以照常点", "info")
+    else:
+        set_tip("准备就绪：先给蓝牙配对，再点右上角『连接』；按 F1 看快捷键", "info")
+    if not gui_test:
+        _dark_titlebar(root)
+    root.after(120, refresh_ports)
+    root.bind("<Key>", on_key)
 
     if gui_test:
-        tmp_rec = None
+        # 透明但保持映射：窗口不可见，但布局尺寸是真的，才能检查卡片位置
+        try:
+            root.attributes("-alpha", 0.0)
+        except tk.TclError:
+            root.withdraw()
         if demo:
+            ui["demo"] = True
             demo_step(st, 0.5)
-            tmp_rec = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_rec_guitest")
-            shutil.rmtree(tmp_rec, ignore_errors=True)
-            os.makedirs(tmp_rec, exist_ok=True)
-            st_conn["rec"] = Recorder(tmp_rec)
-            st_conn["rec_fid"] = -1
-            # 顺带把在线调参窗口也建一遍，保证 Tk 代码没有拼错的地方
-            st_conn["port_handle"] = "DEMO"
-            send_param("?\n")
+            ui["last_img_t"] = time.time()
+            start_rec()
             open_param_win()
-        root.withdraw()
-        state = {"params": len(st_conn["params"].items)}
+            send_param("?\n")
+            # 把「不带硬件的按钮」也跑一遍，保证回调里没有拼错的变量
+            if ui["param_win"] is not None:
+                ui["param_win"].withdraw()
+            help_win = show_help()
+            if help_win is not None:
+                help_win.withdraw()
+            show_diag()
+            nudge_image()
+            save_png(os.path.join(imgdir, "_guitest.png"), quiet=True)
+        ui["alive"] = True
+        result = {}
 
-        def _finish():
-            state["drawn"] = photo["img"] is not None
-            state["items"] = len(canvas.find_all())
-            if st_conn["rec"]:
-                state["recn"] = st_conn["rec"].n
-                st_conn["rec"].finish()
-                st_conn["rec"] = None
-            root.destroy()
+        def finish():
+            try:
+                result["drawn"] = photo["item"] is not None
+                result["items"] = len(canvas.find_all())
+                result["params"] = len(pm.items)
+                if ui["rec"] is not None:
+                    result["recn"] = ui["rec"].n
+                    ui["rec"].finish()
+                    ui["rec"] = None
+                result["img_ms"] = list(ui["img_ms"])
+                result["errors"] = list(ui["errors"])
+                root.update_idletasks()
+                geo = {}
+                clipped = []
 
-        root.after(1300, _finish)
-        root.after(150, pump)
+                def walk(w):
+                    for c in w.winfo_children():
+                        try:
+                            if c.winfo_ismapped():
+                                rw, ww = c.winfo_reqwidth(), c.winfo_width()
+                                rh, wh = c.winfo_reqheight(), c.winfo_height()
+                                if ww > 1 and (rw > ww + 2 or rh > wh + 2):
+                                    txt = ""
+                                    try:
+                                        txt = str(c.cget("text"))[:24]
+                                    except Exception:
+                                        pass
+                                    clipped.append((c.winfo_class(), txt, rw, ww, rh, wh))
+                        except Exception:
+                            pass
+                        walk(c)
+
+                walk(root)
+                result["clipped"] = clipped
+                for name, w in (("画面", img_card), ("波形", wave_card), ("数值", num_card),
+                                ("电机", mot_card), ("状态", stat_card), ("工具", tool_card),
+                                ("底栏", foot)):
+                    geo[name] = (w.winfo_x(), w.winfo_y(), w.winfo_width(), w.winfo_height())
+                result["geo"] = geo
+                result["win"] = (root.winfo_width(), root.winfo_height())
+            except Exception as e:
+                result.setdefault("errors", []).append("finish 异常: %r" % (e,))
+            finally:
+                # 不管自检本身出什么错，窗口一定要关，别把命令行挂住
+                ui["alive"] = False
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+
+        def hard_close():
+            ui["alive"] = False
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+        root.after(1600, finish)
+        root.after(6000, hard_close)   # 兜底：自检窗口最多存在 6 秒
+        root.after(120, pump)
         root.mainloop()
-        print("界面自检：窗口 OK，画布元素 %d 个，图像%s 录制 %d 帧" %
-              (state.get("items", 0), "已绘制" if state.get("drawn") else "未绘制",
-               state.get("recn", 0)))
-        if demo and not state.get("drawn"):
-            raise RuntimeError("演示模式下没有画出图像")
-        if demo and not state.get("recn"):
-            raise RuntimeError("演示模式下没有录到帧")
-        if demo and not state.get("params"):
-            raise RuntimeError("演示模式下调参面板没有参数表")
-        if tmp_rec:
-            shutil.rmtree(tmp_rec, ignore_errors=True)
+        shutil.rmtree(rec_dir, ignore_errors=True)
+        try:
+            os.remove(os.path.join(imgdir, "_guitest.png"))
+        except OSError:
+            pass
+        ms = result.get("img_ms") or [0.0]
+        med = sorted(ms)[len(ms) // 2]
+        bench = 0.0
+        if demo and st.gray is not None:
+            # 只测“我们自己的渲染代码”：合成 + PNG 编码，不受整机忙闲影响
+            t0 = time.perf_counter()
+            for _ in range(20):
+                make_png(st.gw, st.gh, compose_rgb(
+                    st.gray, st.gw, st.gh, st.edges,
+                    st.vision["tgt"] if st.vision else None,
+                    st.telem["err"] if st.telem else None))
+            bench = (time.perf_counter() - t0) / 20.0 * 1000.0
+        print("界面自检：画布元素 %d 个，图像%s，调参 %d 个，录制 %d 帧；"
+              "合成+编码 %.2f ms/帧；实际刷新中位 %.2f ms（最多 %.2f ms）"
+              % (result.get("items", 0), "已绘制" if result.get("drawn") else "未绘制",
+                 result.get("params", 0), result.get("recn", 0),
+                 bench, med, max(ms)))
+        print("窗口 %dx%d  卡片位置 %s" % (result.get("win", (0, 0))[0],
+                                         result.get("win", (0, 0))[1], result.get("geo", {})))
+        if result.get("clipped"):
+            print("控件被裁切 %d 个：%s" % (len(result["clipped"]), result["clipped"][:8]))
+        if result.get("errors"):
+            raise RuntimeError("界面回调异常: %s" % result["errors"][0])
+        if demo:
+            if not result.get("drawn"):
+                raise RuntimeError("演示模式下没有画出图像")
+            if not result.get("recn"):
+                raise RuntimeError("演示模式下没有录到帧")
+            if not result.get("params"):
+                raise RuntimeError("演示模式下调参面板没有参数表")
+            if bench > 10.0:
+                raise RuntimeError("合成+编码 %.1f ms/帧，太慢了（应该 <10ms）" % bench)
         return
 
     if port_hint:
@@ -1688,9 +2495,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
     elif auto:
         root.after(400, auto_connect)
 
-    root.after(150, pump)
+    root.after(40, pump)
     root.mainloop()
-
 
 # ----------------------------------------------------------------------
 # 自检
@@ -1759,6 +2565,42 @@ def selftest():
     print("自检通过：帧 %d 坏帧 %d 图像 %d 张 %dx%d 编码 %d B 数值帧 %d B" %
           (parser.frames, parser.bad, st.images, gw, gh, len(enc), TELEM_LEN))
     print("示例图片：", out)
+
+    # 后台串口线程自检：收发都不在界面线程，掉线也不会卡窗口
+    class _StubPort:
+        def __init__(self, data):
+            self.data = bytearray(data)
+            self.written = bytearray()
+            self.closed = False
+
+        def read(self, n=4096):
+            out = bytes(self.data[:n])
+            del self.data[:n]
+            return out
+
+        def write(self, data):
+            self.written += bytes(data)
+            return len(data)
+
+        def close(self):
+            self.closed = True
+
+    stub = _StubPort(stream)
+    link = SerialLink(stub)
+    got = bytearray()
+    t_end = time.time() + 2.0
+    while time.time() < t_end and len(got) < len(stream):
+        try:
+            got += link.rx.get(timeout=0.05)
+        except queue.Empty:
+            pass
+    link.send(b"x")
+    time.sleep(0.2)
+    link.close()
+    time.sleep(0.2)
+    assert bytes(got) == bytes(stream), "后台线程没收全数据 %d/%d" % (len(got), len(stream))
+    assert b"x" in stub.written, "后台线程没把命令写出去"
+    print("后台串口自检通过：收到 %d 字节，写出 %r，线程已退出" % (len(got), bytes(stub.written)))
     print("串口列表：", list_ports() or "（没有）")
 
     # 在线调参协议自检（和固件 param_store.c 的文本格式一致）
