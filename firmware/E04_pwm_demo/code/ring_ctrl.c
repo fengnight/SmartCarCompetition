@@ -9,6 +9,7 @@ static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
     s->phase = phase;
     s->since = now;
     s->hits = 0;
+    s->missed = 0;
     ring_mode = phase == R_LOOP ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
 }
@@ -35,6 +36,10 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         abort_ring(s, now);
         return;
     }
+    if (s->phase == R_CONFIRM && now - s->last_frame >= 150u) {
+        enter(s, R_IDLE, now);
+        return;
+    }
     if (fresh) s->last_frame = now;
     if (s->phase >= R_TURN_IN && s->phase <= R_EXIT && now - s->last_frame >= 150u) {
         abort_ring(s, now);
@@ -49,13 +54,19 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             s->side = side;
             s->started = now;
             enter(s, R_CONFIRM, now);
+            s->hits = 1;
         }
         break;
     case R_CONFIRM:
-        if (now - s->last_frame >= 150u || (fresh && side != s->side))
+        if (!fresh) break;
+        if (!f->tracked || (side && side != s->side)) {
             enter(s, R_IDLE, now);
-        else if (fresh && elapsed >= (uint32_t)p->conf_ms)
-            enter(s, R_TURN_IN, now);
+        } else if (!side) {
+            if (++s->missed >= 2) enter(s, R_IDLE, now);
+        } else {
+            if (++s->hits >= 3 && elapsed >= (uint32_t)p->conf_ms)
+                enter(s, R_TURN_IN, now);
+        }
         break;
     case R_TURN_IN:
         if (fresh) {

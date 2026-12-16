@@ -13,7 +13,7 @@ typedef struct {
 } ring_frame_t;
 typedef struct {
     ring_phase_t phase;
-    int side, hits, blocked;
+    int side, hits, blocked, missed;
     uint32_t started, since, last_frame, faults;
 } ring_state_t;
 extern ring_params_t ring_params;
