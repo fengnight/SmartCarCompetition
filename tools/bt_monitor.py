@@ -40,6 +40,16 @@ T_TELEM, T_IMG_HEAD, T_IMG_DATA, T_EDGE, T_VISION = 0x01, 0x02, 0x03, 0x04, 0x05
 
 LANE_NAMES = ["长直", "短线", "左弯", "右弯", "Z弯", "十字", "环岛", "斑马",
               "?", "断路", "丢线", "未知"]
+# 路段名 → 颜色（直道绿、弯道橙、特殊元素紫、异常红、未知灰）
+LANE_COLORS = ["#3ddc84", "#4cc2ff", "#ffb74d", "#ffb74d", "#c792ea", "#c792ea",
+               "#c792ea", "#c792ea", "#7d90a6", "#ff5f56", "#ff5f56", "#7d90a6"]
+
+
+def lane_name_color(v):
+    """遥测里的 lane 字节 → (中文名, 颜色)。越界就当未知处理。"""
+    if 0 <= v < len(LANE_NAMES):
+        return LANE_NAMES[v], LANE_COLORS[v]
+    return "未知(%d)" % v, LANE_COLORS[-1]
 MODE_NAMES = ["停车", "只视觉", "左轮", "右轮", "双轮", "闭环"]
 
 # 数值帧 56 字节
@@ -1683,6 +1693,29 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             except Exception as e:
                 _log("录帧失败 %r" % (e,))
 
+    def draw_lane_overlay(name, color):
+        """在画面左上角画一个「路段 XXX」的标签（深底彩字，随 DPI 缩放）。
+
+        画面每来一帧会 canvas.delete("all")，所以这里每次都检查还在不在；
+        不在就重建，在就只改文字和颜色 —— 不用整块重画。
+        """
+        items = canvas.find_withtag("lanetag")
+        txt = next((i for i in items if canvas.type(i) == "text"), None)
+        box = next((i for i in items if canvas.type(i) == "rectangle"), None)
+        if txt is None or box is None:
+            for i in items:
+                canvas.delete(i)
+            box = canvas.create_rectangle(0, 0, 0, 0, fill="#0a1118", outline=BORDER,
+                                          tags="lanetag")
+            txt = canvas.create_text(0, 0, anchor="nw", text="", fill=color,
+                                     font=(MONO, 11, "bold"), tags="lanetag")
+        canvas.itemconfigure(txt, text="路段 " + name, fill=color)
+        canvas.coords(txt, z(8), z(7))
+        bx = canvas.bbox(txt)
+        if bx:
+            canvas.coords(box, bx[0] - z(5), bx[1] - z(3), bx[2] + z(5), bx[3] + z(3))
+            canvas.tag_raise(txt, box)
+
     def save_png(path=None, quiet=False):
         if st.gray is None:
             set_tip("还没有图像可存", "warn")
@@ -1815,9 +1848,13 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 set_tip("已连上，但还没收到数值帧…", "warn")
             return
 
-        lane = LANE_NAMES[t["lane"]] if t["lane"] < len(LANE_NAMES) else str(t["lane"])
+        lane, lcol = lane_name_color(t["lane"])
         mode = MODE_NAMES[t["mode"]] if t["mode"] < len(MODE_NAMES) else str(t["mode"])
         set_text(num_hint, "lane %s" % lane)
+        set_text(chips["路段"], "%s (%d)" % (lane, t["lane"]))
+        chips["路段"].config(fg=lcol)
+        if st.gray is not None:              # 还没有图就别在空白画布上挂标签
+            draw_lane_overlay(lane, lcol)
 
         err = t["err"]
         ecol = ACC if abs(err) < 40 else (AMBER if abs(err) < 120 else RED)
@@ -1833,9 +1870,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         avg_err = (sum(abs(v) for v in hist) / len(hist)) if hist else 0.0
         max_err = max((abs(v) for v in hist), default=0.0)
         csv_on = "开" if ui["wr"] is not None else "关"
-        set_text(detail2, "丢线 %s · 有效 %s · 平均 %.1f / 最大 %.1f px · CSV %s"
+        set_text(detail2, "丢线 %s · 有效 %s · 视觉 %.1f ms · 平均 %.1f / 最大 %.1f px · CSV %s"
                  % ("是" if t["lost"] else "否", "是" if t["valid"] else "否",
-                    avg_err, max_err, csv_on))
+                    t["vis_us"] / 1000.0, avg_err, max_err, csv_on))
 
         draw_motor(t["duty_l"], t["wheel_l"], motor_rows["左轮"])
         draw_motor(t["duty_r"], t["wheel_r"], motor_rows["右轮"])
@@ -1847,7 +1884,6 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         age = t["age10"] * 10
         set_text(chips["帧龄"], "%d ms" % age)
         chips["帧龄"].config(fg=GREEN if age < 150 else (AMBER if age < 400 else RED))
-        set_text(chips["视觉耗时"], "%.1f ms" % (t["vis_us"] / 1000.0))
 
         if "ring_state" in t:
             phase = ("待机", "确认", "入环", "环内", "出环", "冷却")[t["ring_state"] % 6]
@@ -2331,7 +2367,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
     chips = {}
     sgrid = tk.Frame(stat_body, bg=CARD)
     sgrid.pack(fill="x")
-    for i, key in enumerate(("模式", "摄像头", "帧龄", "视觉耗时", "环岛", "直角弯")):
+    for i, key in enumerate(("路段", "模式", "摄像头", "帧龄", "环岛", "直角弯")):
         r, c = divmod(i, 3)
         cell = tk.Frame(sgrid, bg=CARD)
         cell.grid(row=r, column=c, sticky="w", padx=(0, z(20)), pady=z(4))
@@ -2423,6 +2459,10 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
 
                 walk(root)
                 result["clipped"] = clipped
+                # 路段标签必须真的画在画布上（回归用：改布局时别把它弄丢）
+                tags = [i for i in canvas.find_withtag("lanetag") if canvas.type(i) == "text"]
+                result["lane_tag"] = canvas.itemcget(tags[0], "text") if tags else ""
+                result["lane_chip"] = chips["路段"].cget("text")
                 for name, w in (("画面", img_card), ("波形", wave_card), ("数值", num_card),
                                 ("电机", mot_card), ("状态", stat_card), ("工具", tool_card),
                                 ("底栏", foot)):
@@ -2478,6 +2518,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             print("控件被裁切 %d 个：%s" % (len(result["clipped"]), result["clipped"][:8]))
         if result.get("errors"):
             raise RuntimeError("界面回调异常: %s" % result["errors"][0])
+        print("路段显示：画面标签 %r，状态格 %r"
+              % (result.get("lane_tag", ""), result.get("lane_chip", "")))
         if demo:
             if not result.get("drawn"):
                 raise RuntimeError("演示模式下没有画出图像")
@@ -2485,6 +2527,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 raise RuntimeError("演示模式下没有录到帧")
             if not result.get("params"):
                 raise RuntimeError("演示模式下调参面板没有参数表")
+            if not result.get("lane_tag", "").startswith("路段"):
+                raise RuntimeError("画面上没有路段标签")
             if bench > 10.0:
                 raise RuntimeError("合成+编码 %.1f ms/帧，太慢了（应该 <10ms）" % bench)
         return
