@@ -158,7 +158,7 @@ control_output_t control_update(control_state_t *st,
 
     /* 误差越大越慢（入弯前提前减速） */
     speed -= p->speed_err_gain * (fabsf(st->err_f) / 100.0f);
-    speed = clampf(speed, fminf(p->min_speed, p->base_speed), p->base_speed);
+    speed = clampf(speed, p->min_speed, p->base_speed);
 
     /* 速度变化率限制：不允许一拍之内从 0 跳到满，保护齿轮 */
     float max_delta = p->speed_slew * dt;
@@ -170,23 +170,9 @@ control_output_t control_update(control_state_t *st,
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
     float steer = st->steer_cmd;
-    int active_turn = in->circle_bias != 0.0f && in->valid;
-    if (active_turn)
+    if (in->circle_bias && in->valid)
         steer = clampf(in->circle_bias, -p->steer_max, p->steer_max);
     float d = steer * p->diff_gain;
-    /* Use the wider differential only when the filtered error supports the
-     * turn direction. Corner and ring overrides have their own confirmation. */
-    if (in->lane_status != LANE_CIRCLE && !active_turn) {
-        float cap = 0.70f;
-        int consistent_turn = in->valid && !in->lost &&
-            ((in->lane_status == LANE_LEFT_TURN && steer < 0.0f && st->err_f < 0.0f) ||
-             (in->lane_status == LANE_RIGHT_TURN && steer > 0.0f && st->err_f > 0.0f));
-        if (consistent_turn) {
-            float sharpness = clampf((fabsf(st->err_f) - 25.0f) / 30.0f, 0.0f, 1.0f);
-            cap += 0.20f * sharpness;
-        }
-        d = clampf(d, -cap, cap);
-    }
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);
 
@@ -209,8 +195,6 @@ control_output_t control_update(control_state_t *st,
 void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f)
 {
     in->circle_bias = in->ring_cap = 0;
-    if (s->phase == R_CONFIRM && in->valid && f->tracked)
-        in->ring_cap = ring_params.speed;
     if (s->phase < R_TURN_IN || s->phase > R_EXIT) return;
     in->ring_cap = ring_params.speed;
     if (!in->valid || !f->tracked) return;
