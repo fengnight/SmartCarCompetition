@@ -27,6 +27,7 @@ import json
 import math
 import os
 import queue
+import re
 import struct
 import sys
 import tempfile
@@ -221,11 +222,17 @@ class ParamModel:
         self.n_ok = 0
         self.n_err = 0
         self._last_hash = ""
+        self.expect = 0        # 车端 @PBEGIN 报的参数总数
+        self.n_recv = 0        # 这一轮真正收到几行 @P
+        self.missing = 0       # 差了几行（>0 说明传输丢字节了）
 
     def clear(self):
         self.items = []
         self.dirty = 0
         self.stored = 0
+        self.expect = 0
+        self.n_recv = 0
+        self.missing = 0
 
     def by_name(self, name):
         for it in self.items:
@@ -235,6 +242,12 @@ class ParamModel:
 
     def on_line(self, line):
         """吃掉一条参数协议行；返回 True 表示这行属于调参协议"""
+        if line.startswith("@PBEGIN"):
+            p = line.split()
+            self.expect = int(p[1]) if len(p) > 1 else 0
+            self.n_recv = 0
+            return True
+
         if line.startswith("@P "):
             p = line[3:].split()
             if len(p) < 7:
@@ -245,6 +258,7 @@ class ParamModel:
                       "def": float(p[5]), "dot": int(p[6])}
             except ValueError:
                 return True
+            self.n_recv += 1
             while len(self.items) <= it["i"]:
                 self.items.append(None)
             self.items[it["i"]] = it
@@ -255,6 +269,7 @@ class ParamModel:
             self.dirty = int(p[2]) if len(p) > 2 else 0
             self.stored = int(p[3]) if len(p) > 3 else 0
             self.items = [x for x in self.items if x]
+            self.missing = max(0, self.expect - len(self.items)) if self.expect else 0
             return True
 
         if line.startswith("@OK"):
@@ -941,6 +956,7 @@ class Recorder:
         self.n = 0
         self.t0 = time.time()
         self.t_end = None
+        self.dur = 0.0
         self.params = []
         self.stop_reason = ""
         self.telem_path = os.path.join(self.dir, "telemetry.csv")
@@ -1007,8 +1023,9 @@ class Recorder:
 
     def finish(self):
         self.t_end = time.time()
+        self.dur = max(0.0, self.t_end - self.t0)
         try:
-            self.ev("结束记录，共 %d 帧" % self.n)
+            self.ev("结束记录，共 %d 帧，用时 %.1f 秒" % (self.n, self.dur))
             try:
                 self._fh.close()
             except Exception:
@@ -1023,14 +1040,56 @@ class Recorder:
                 json.dump({"name": self.name,
                            "start": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.t0)),
                            "end": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.t_end)),
-                           "seconds": round(self.t_end - self.t0, 1),
+                           "seconds": round(self.dur, 1),
                            "frames": self.n,
                            "stop_reason": self.stop_reason,
                            "params": {it["name"]: it["val"] for it in self.params}},
                           f, ensure_ascii=False, indent=1)
         except Exception as e:
             _log("结束记录出错: %r" % (e,))
+        self._rename_final()
         return self.dir
+
+    def _rename_final(self):
+        """录完把“帧数 + 录制时长”写进文件夹名。
+
+        开始录的时候还不知道会录多少，所以先用时间戳建目录；
+        停录时改名成  001_20261216_155107_502_0123f_045.6s
+        （0123f = 123 帧，045.6s = 录了 45.6 秒）。按文件名排序仍然等于按时间排序，
+        扫一眼就知道每趟录了多少、跑了多久，不用一个个点开 meta.json。
+        """
+        suffix = "_%04df_%05.1fs" % (self.n, self.dur)
+        newdir = self.dir + suffix
+        try:
+            if os.path.exists(newdir):
+                raise OSError("目标文件夹已存在")
+            os.rename(self.dir, newdir)
+        except OSError as e:
+            _log("录制文件夹改名失败（名字里就没带帧数/时长）: %r" % (e,))
+            return False
+        self.dir = newdir
+        self.fdir = os.path.join(self.dir, "frames")
+        self.name = os.path.basename(newdir)
+        # latest.txt 永远指向最后/正在录的那个文件夹，改名后要跟着更新
+        try:
+            with open(os.path.join(self.root, "latest.txt"), "w", encoding="utf-8") as f:
+                f.write(self.name + "\n")
+        except OSError:
+            pass
+        # meta.json 里的 name 同步，回放/脚本读到的名字和文件夹一致
+        try:
+            mp = os.path.join(self.dir, "meta.json")
+            with open(mp, encoding="utf-8") as f:
+                meta = json.load(f)
+            meta["name"] = self.name
+            meta["frames"] = self.n
+            meta["seconds"] = round(self.dur, 1)
+            with open(mp, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=1)
+        except Exception as e:
+            _log("meta.json 改名同步失败: %r" % (e,))
+        _log("REC 改名 -> " + self.name)
+        return True
 
 
 # ----------------------------------------------------------------------
@@ -1215,6 +1274,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         "params": ParamModel(param_dir), "param_win": None,
         "auto_rec": record_on, "rec_want_params": False, "remote": None,
         "param_rebuild_fn": None, "param_rebuild": False, "param_msg_lbl": None,
+        "param_lbls": {}, "param_ask_t": 0.0, "param_read_tries": 0,
+        "rc_mode": False, "n_param_tx": 0,
         "img_ms": [], "errors": [],
     }
     pm = ui["params"]
@@ -1545,6 +1606,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         cmd = txt.strip()
         lines = []
         if cmd == "?":
+            lines.append("@PBEGIN %d" % len(DEMO_PARAMS))
             for i, (n, v, lo, hi, df, dot) in enumerate(DEMO_PARAMS):
                 lines.append("@P %d %s %s %s %s %s %d"
                              % (i, n, fmt_val(v, dot), fmt_val(lo, dot),
@@ -1577,6 +1639,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             pm.save_local(tag=True)
 
     def send_param(txt):
+        if txt[:1] == "P":
+            ui["n_param_tx"] += 1        # 只数“真正往车上写参数”的次数（自检用）
         if ui["demo"]:
             demo_param_command(txt)
         else:
@@ -1627,6 +1691,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             ui["param_win"] = None
             ui["param_rebuild_fn"] = None
             ui["param_msg_lbl"] = None
+            ui["param_lbls"] = {}
             try:
                 win.unbind_all("<MouseWheel>")
             except Exception:
@@ -1638,48 +1703,62 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
 
         win.protocol("WM_DELETE_WINDOW", close_param_win)
 
+        building = {"on": False}    # 重建面板时 sc.set() 也会触发 on_scale，别当成人在拖
+
         def on_scale(name, v, lbl, dot):
             v = float(v)
             lbl.config(text=fmt_val(v, dot))
-            it = pm.by_name(name)
-            if it and abs(it["val"] - v) < 1e-12:
+            if building["on"]:
                 return                  # 只是重建面板时的 set()，不用发
+            it = pm.by_name(name)
+            # 滑块有分辨率，会把车端原值“吸”到最近的刻度上。差半个刻度以内
+            # 不算改动 —— 免得点一下滑块、值没变也往车上写一遍。
+            if it and abs(it["val"] - v) <= max(0.5 * 10.0 ** (-int(dot)), 1e-9) * 1.0001:
+                return
             ui["pend"][name] = (v, time.time())
 
         def rebuild():
-            for w in inner.winfo_children():
-                w.destroy()
-            if not pm.items:
-                tk.Label(inner, text="还没有参数表。\n先连上车，再点上面的『读参数』。",
-                         bg=PAGE, fg=DIM, justify="left",
-                         font=(UI, 10)).pack(anchor="w", pady=z(20), padx=z(8))
-                return
-            for it in pm.items:
-                if not it:
-                    continue
-                row = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-                row.pack(fill="x", pady=z(2))
-                tk.Label(row, text=it["name"], width=9, anchor="w", bg=CARD,
-                         fg=ACC, font=(MONO, 10, "bold")).pack(side="left", padx=(z(10), 0), pady=z(4))
-                lbl = tk.Label(row, text=fmt_val(it["val"], it["dot"]), width=9,
-                               anchor="e", bg=CARD, fg=FGTXT, font=(MONO, 10))
-                lbl.pack(side="right", padx=(0, z(10)))
-                span = max(it["max"] - it["min"], 1e-9)
-                res = max(span / 200.0, 10.0 ** (-int(it["dot"])))
-                sc = tk.Scale(row, from_=it["min"], to=it["max"], resolution=res,
-                              orient="horizontal", showvalue=0, length=z(360),
-                              bg=CARD, fg=FGTXT, troughcolor="#0a1118",
-                              activebackground=ACC, highlightthickness=0,
-                              sliderlength=z(14), width=z(9), bd=0,
-                              font=(UI, 8),
-                              command=lambda v, n=it["name"], lb=lbl, d=it["dot"]:
-                                      on_scale(n, v, lb, d))
-                sc.pack(side="left", fill="x", expand=True, padx=z(8), pady=z(2))
-                sc.set(it["val"])
+            building["on"] = True
+            try:
+                for w in inner.winfo_children():
+                    w.destroy()
+                ui["param_lbls"] = {}
+                if not pm.items:
+                    tk.Label(inner, text="还没有参数表。\n先连上车，再点上面的『读参数』。",
+                             bg=PAGE, fg=DIM, justify="left",
+                             font=(UI, 10)).pack(anchor="w", pady=z(20), padx=z(8))
+                    return
+                for it in pm.items:
+                    if not it:
+                        continue
+                    row = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+                    row.pack(fill="x", pady=z(2))
+                    tk.Label(row, text=it["name"], width=9, anchor="w", bg=CARD,
+                             fg=ACC, font=(MONO, 10, "bold")).pack(side="left", padx=(z(10), 0), pady=z(4))
+                    lbl = tk.Label(row, text=fmt_val(it["val"], it["dot"]), width=9,
+                                   anchor="e", bg=CARD, fg=FGTXT, font=(MONO, 10))
+                    lbl.pack(side="right", padx=(0, z(10)))
+                    ui["param_lbls"][it["name"]] = lbl
+                    span = max(it["max"] - it["min"], 1e-9)
+                    res = max(span / 200.0, 10.0 ** (-int(it["dot"])))
+                    sc = tk.Scale(row, from_=it["min"], to=it["max"], resolution=res,
+                                  orient="horizontal", showvalue=0, length=z(360),
+                                  bg=CARD, fg=FGTXT, troughcolor="#0a1118",
+                                  activebackground=ACC, highlightthickness=0,
+                                  sliderlength=z(14), width=z(9), bd=0,
+                                  font=(UI, 8),
+                                  command=lambda v, n=it["name"], lb=lbl, d=it["dot"]:
+                                          on_scale(n, v, lb, d))
+                    sc.pack(side="left", fill="x", expand=True, padx=z(8), pady=z(2))
+                    sc.set(it["val"])
+            finally:
+                building["on"] = False
 
         def do_read():
             pm.clear()
             ui["pend"].clear()
+            ui["param_read_tries"] = 0
+            ui["param_ask_t"] = time.time()      # 1.5 秒没回音自动补发
             send_param("?\n")
             msg.config(text="正在读车端参数…", fg=AMBER)
 
@@ -1763,9 +1842,25 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         set_tip("记录已保存：%s（可直接打开 playback.html 回放）" % d, "ok")
 
     def on_evt(ev):
-        """车端运行事件：@EVT GO / @EVT STOP USER|LOST|CAM"""
+        """车端运行事件：@EVT GO / @EVT RC / @EVT STOP USER|LOST|CAM
+
+        GO = 车自己跑起来（按 M 发车 / 串口 5）→ 自动开录。
+        RC = 遥控接手开车（图传里点方向键）→ **不**自动开录：
+             人在手动开，画面里没有循迹数据，录下来也没法复盘；
+             想录就手动点底部的『● 录制』，那条路照旧可用。
+        """
         ev = (ev or "").upper()
+        if ev == "RC":
+            ui["rc_mode"] = True
+            if ui["rec"] is not None:
+                ui["rec"].ev("遥控接手 @EVT RC（不自动录制）")
+            set_tip("遥控开车：这段不自动录制（要录请点底部『● 录制』）", "info")
+            return
         if ev == "GO":
+            if ui["rc_mode"]:
+                if ui["rec"] is not None:
+                    ui["rec"].ev("发车 @EVT GO（遥控中，不自动录制）")
+                return
             if ui["rec"] is None and ui["auto_rec"]:
                 start_rec()
                 set_tip("发车：自动开始录制", "ok")
@@ -1773,6 +1868,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 ui["rec"].ev("发车 @EVT GO")
             return
         if ev.startswith("STOP"):
+            ui["rc_mode"] = False
             reason = ev[4:].strip() or "USER"
             names = {"USER": "手动停车",
                      "LOST": "丢线自动锁停",
@@ -1819,6 +1915,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
 
     def rc_push():
         v, w = rc_vec()
+        # 遥控一开手动模式，就先把“遥控中”记下来：万一来不及收到车端的 @EVT RC，
+        # 也不会因为一条 @EVT GO 就把录制打开。
+        ui["rc_mode"] = True
         send("D%d,%d\r\n" % (int(round(v * 100)), int(round(w * 100))))
         if rc["lbl"] is not None:
             set_text(rc["lbl"], "前进 %+d%%   转向 %+d%%" % (int(round(v * 100)), int(round(w * 100))))
@@ -1849,6 +1948,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 pass
             rc["job"] = None
         rc["held"].clear()
+        ui["rc_mode"] = False          # 遥控结束，之后再发车就恢复自动录制
         send("D0,0\r\n")
         send("0")                 # 顺手回停车模式，别让车一直留在遥控模式
         if rc["win"] is not None:
@@ -2068,6 +2168,18 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         send("V")
         set_tip("已让车强制打开图像（V）", "ok")
 
+    def beep_test():
+        """让车上的蜂鸣器响 200ms（车端命令 m，串口里 t 也行）。
+
+        用来单独验证蜂鸣器：听到 = 蜂鸣器/接线/驱动方式都对；
+        听不到就按 docs/07 引脚表「五点五」查（是不是无源蜂鸣器、是不是接在 C13）。
+        """
+        if ui["link"] is None and not ui["demo"]:
+            set_tip("还没连上车：先点右上角『连接』再测蜂鸣器", "warn")
+            return
+        send("m")
+        set_tip("已让车上蜂鸣器响 200ms —— 听不到就是蜂鸣器/接线的问题", "info")
+
     def show_diag():
         info = ("串口 %s @%d | 收到字节 %d | 完整帧 %d | 坏帧 %d | 图像 %d 张 %dx%d | 文本 %s"
                 % (ui["port"] or "未连接", ui["baud"], parser.bytes_in, parser.frames,
@@ -2281,7 +2393,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             ("k", "s            "), ("", "图源 IPM（逆透视）⇄ RAW（原始摄像头）\n"),
             ("k", "g            "), ("", "分辨率 94×60 ⇄ 188×120\n"),
             ("k", "r            "), ("", "把当前画面存成 PNG（在 bt_img\\ 里）\n"),
-            ("k", "t            "), ("", "打开在线调参（拖动滑条即改，车上自动存 Flash）\n"),
+            ("k", "t            "), ("", "打开在线调参（拖动滑条即改，车端屏幕当场跟着变）\n"),
+            ("k", "m            "), ("", "让车上蜂鸣器响 200ms（测蜂鸣器/接线）\n"),
             ("k", "F1           "), ("", "这个帮助\n"),
             ("h", "画面图例\n"),
             ("", "绿线=左边界   红线=右边界   黄线=中线\n"
@@ -2317,7 +2430,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             show_help()
             return
         k = (ev.char or "").lower()
-        if k in ("b", "v", "g", "s", "x", "0", "1", "2", "3", "4", "5", "c", "p", "o"):
+        if k in ("b", "v", "g", "s", "x", "0", "1", "2", "3", "4", "5", "c", "p", "o", "m"):
             send(k)
         elif k == "r":
             save_png()
@@ -2392,15 +2505,63 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 continue
             if pm.on_line(line):
                 if line.startswith("@PEND"):
+                    ui["param_ask_t"] = 0.0        # 参数表回来了，不用补发
                     ui["param_rebuild"] = True
+                    if pm.missing:
+                        # 收到的行数比 @PBEGIN 报的少 → 传输丢了，排队重读
+                        ui["param_ask_t"] = time.time()
+                        set_tip("参数表少了 %d 项，准备自动重读…" % pm.missing, "warn")
                     if ui["rec_want_params"]:
                         ui["rec_want_params"] = False
                         if ui["rec"] is not None:
                             ui["rec"].save_params([x for x in pm.items if x])
+                # 车端回 @OK 时带的是“夹到上下限之后”的真值：把它贴回面板上，
+                # 一眼就能看到车上实际生效的是多少（被限幅了也不会两边数字不一致）
+                if line.startswith("@OK"):
+                    p = line.split()
+                    if len(p) >= 3:
+                        it = pm.by_name(p[1])
+                        lbl = ui["param_lbls"].get(p[1])
+                        if it and lbl is not None:
+                            try:
+                                set_text(lbl, fmt_val(it["val"], it["dot"]))
+                            except Exception:
+                                pass
                 if (line.startswith("@SAVE") or line.startswith("@AUTOSAVE")) and "ok" in line:
                     pm.save_local(tag=True)
 
+    def update_param_msg():
+        """调参窗口底部那行状态：几项参数、存没存 Flash、车端最后回的那句。"""
+        lbl = ui["param_msg_lbl"]
+        if lbl is None:
+            return
+        last = pm.last or "—"
+        txt = "参数 %d 个 · %s · %s" % (
+            len(pm.items),
+            "车端已存 Flash" if pm.stored else "车端还没存 Flash（发车前会存一次）",
+            last)
+        if pm.missing:
+            txt += " · 少了 %d 项" % pm.missing
+        try:
+            set_text(lbl, txt)
+            lbl.config(fg=RED if last.startswith("@ERR") else DIM)
+        except Exception:
+            pass
+
     def flush_params():
+        # 点了『读参数』一直没回音、或者回来的 @P 行数比车端报的少（蓝牙丢字节），
+        # 就自动重读两次，省得人再点一遍还以为调参坏了。
+        if ui["param_ask_t"] and time.time() - ui["param_ask_t"] > 1.5:
+            ui["param_ask_t"] = 0.0
+            if ui["param_read_tries"] < 2 and (ui["link"] is not None or ui["demo"]):
+                ui["param_read_tries"] += 1
+                pm.clear()
+                ui["pend"].clear()
+                send_param("?\n")
+                set_tip("参数表没读全（第 %d 次自动重读）…" % ui["param_read_tries"], "warn")
+            else:
+                set_tip("读参数没回音：检查蓝牙能不能双向通（车能发、命令发不进），"
+                        "或车是不是没上电", "err")
         pend = ui["pend"]
         if pend and ui["link"] is None and not ui["demo"]:
             pend.clear()
@@ -2413,6 +2574,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                     fn()
                 except Exception as e:
                     _log("调参面板重建失败: %r" % (e,))
+            update_param_msg()
             return
         now = time.time()
         for name, (val, ts) in list(pend.items()):
@@ -2435,15 +2597,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                     fn()
                 except Exception as e:
                     _log("调参面板重建失败: %r" % (e,))
-            lbl = ui["param_msg_lbl"]
-            if lbl is not None:
-                try:
-                    set_text(lbl, "参数 %d 个 · %s · %s"
-                             % (len(pm.items),
-                                "车端已存 Flash" if pm.stored else "车端还没存 Flash",
-                                pm.last or "—"))
-                except Exception:
-                    pass
+            update_param_msg()
 
     def on_link_lost(msg):
         if ui["link"] is None:
@@ -2733,8 +2887,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
     tool_grid.pack(fill="x")
     for i, (text, cmd) in enumerate((("存图  r", save_png), ("重发图  V", nudge_image),
                                      ("诊断", show_diag), ("调参  t", open_param_win),
+                                     ("测蜂鸣器  m", beep_test),
                                      ("记录夹", open_rec_dir), ("帮助  F1", show_help))):
-        r, c = divmod(i, 3)
+        r, c = divmod(i, 4)             # 4 列：7 个按钮也只占两行，不会把卡片撑高被裁掉
         b = button(tool_grid, text, cmd)
         b.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else z(6), 0), pady=z(3))
         tool_grid.grid_columnconfigure(c, weight=1)
@@ -2762,6 +2917,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             start_rec()
             open_param_win()
             send_param("?\n")
+            ui["n_param_tx"] = 0        # 从这里开始数：读参数本身不该往车上写任何参数
             # 把「不带硬件的按钮」也跑一遍，保证回调里没有拼错的变量
             if ui["param_win"] is not None:
                 ui["param_win"].withdraw()
@@ -2781,6 +2937,16 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 result["params"] = len(pm.items)
                 if ui["rec"] is not None:
                     result["recn"] = ui["rec"].n
+                    ui["rec"].finish()
+                    ui["rec"] = None
+                # 回归 1：只点了『读参数』，不该有任何 P 命令发出去
+                #（以前重建滑块时 sc.set() 会触发 on_scale，把整张表按刻度重写回车上）
+                result["param_tx"] = ui["n_param_tx"]
+                # 回归 2：遥控接手（@EVT RC）不自动开录，紧接着的 @EVT GO 也不该开
+                on_evt("RC")
+                on_evt("GO")
+                result["rc_no_rec"] = ui["rec"] is None
+                if ui["rec"] is not None:
                     ui["rec"].finish()
                     ui["rec"] = None
                 result["img_ms"] = list(ui["img_ms"])
@@ -2876,6 +3042,11 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 raise RuntimeError("演示模式下没有录到帧")
             if not result.get("params"):
                 raise RuntimeError("演示模式下调参面板没有参数表")
+            if result.get("param_tx"):
+                raise RuntimeError("只是『读参数』，却往车上写了 %d 次参数"
+                                   % result["param_tx"])
+            if not result.get("rc_no_rec"):
+                raise RuntimeError("遥控接手时又自动开录了")
             if not result.get("lane_tag", "").startswith("路段"):
                 raise RuntimeError("画面上没有路段标签")
             if bench > 10.0:
@@ -3000,11 +3171,13 @@ def selftest():
 
     # 在线调参协议自检（和固件 param_store.c 的文本格式一致）
     p2 = Parser()
+    p2.feed(b"@PBEGIN 2\r\n")
     p2.feed(b"@P 0 kp 0.0200 0.0000 0.1000 0.0200 4\r\n")
     p2.feed(b"@P 1 ratio 160 20 250 160 0\r\n")
     p2.feed(b"@PEND 2 0 1\r\n")
     lines = p2.take_lines()
-    assert len(lines) == 3 and lines[0] == "@P 0 kp 0.0200 0.0000 0.1000 0.0200 4", lines
+    assert len(lines) == 4 and lines[0] == "@PBEGIN 2", lines
+    assert lines[1] == "@P 0 kp 0.0200 0.0000 0.1000 0.0200 4", lines
 
     pdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_param_selftest")
     os.makedirs(pdir, exist_ok=True)
@@ -3015,6 +3188,12 @@ def selftest():
         assert len(pm.items) == 2, pm.items
         assert pm.items[1]["name"] == "ratio" and pm.items[1]["dot"] == 0, pm.items
         assert pm.stored == 1 and pm.dirty == 0
+        assert pm.missing == 0, "完整的参数表不该报缺项"
+        # 传输丢行时 ParamModel 要能发现（上位机据此自动重读）
+        pm3 = ParamModel(pdir)
+        for ln in ("@PBEGIN 3", "@P 0 kp 0.0200 0.0000 0.1000 0.0200 4", "@PEND 3 0 1"):
+            assert pm3.on_line(ln), ln
+        assert pm3.missing == 2, pm3.missing
         assert pm.on_line("@OK kp 0.0210")
         assert abs(pm.values()["kp"] - 0.021) < 1e-9, pm.values()
         assert fmt_val(0.02, 4) == "0.0200"
@@ -3041,7 +3220,16 @@ def selftest():
         assert os.path.exists(os.path.join(d, "frames", "f00000.png")), "帧没保存"
         html = open(os.path.join(d, "playback.html"), encoding="utf-8").read()
         assert "f00000.png" in html and "__DATA__" not in html, "回放网页内容不对"
-        print("录制自检通过：帧+telemetry.csv+events.log+playback.html")
+        # 录完的文件夹名必须带“帧数 + 录制时长”，例如 001_..._0001f_000.0s
+        base = os.path.basename(d.rstrip("\\/"))
+        assert re.search(r"_\d{4,}f_\d+\.\ds$", base), "文件夹名没带帧数/时长: %s" % base
+        assert "_0001f_" in base, "帧数和实际不符: %s" % base
+        meta = json.load(open(os.path.join(d, "meta.json"), encoding="utf-8"))
+        assert meta["name"] == base and meta["frames"] == 1, "meta.json 和改名后的文件夹不一致"
+        latest = open(os.path.join(tmp, "latest.txt"), encoding="utf-8").read().strip()
+        assert latest == base, "latest.txt 没跟着改名更新"
+        print("录制自检通过：帧+telemetry.csv+events.log+playback.html，"
+              "目录名带帧数/时长 -> %s" % base)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

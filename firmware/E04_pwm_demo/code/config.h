@@ -100,16 +100,31 @@
 #define SCREEN_ENABLE       1
 #define SCREEN_DIR          TFT180_PORTAIT
 
-/* ---------------- 蜂鸣器（环岛进 / 出提示音） ----------------
- * 有源蜂鸣器（给电平就响）：默认接 C13，本工程没占用。
- *   · 换线只改 BEEP_PIN；低电平响就把 BEEP_ACTIVE_HIGH 改 0。
- *   · 无源蜂鸣器只会"哒"一声，那种要改用 PWM 方波驱动，把 BEEP_ENABLE 设 0。
- *   · 没装蜂鸣器也设 0，整个模块变空操作，不占 Flash。
+/* ---------------- 蜂鸣器（环岛进 / 出提示音 + 上电自检） ----------------
+ * 【重点】以前"蜂鸣器不响"是因为用 GPIO 拉电平去驱动无源蜂鸣器：
+ *   无源蜂鸣器（3脚/2脚模块里标着 2.7k 的那种）只认方波，
+ *   直流电平最多"哒"一声。现在改成和软件一轮 buzzer.c 一样的做法 —— PWM 出方波。
+ *
+ * C13 在逐飞库里就是 TIM8_CH4 的重映射口，所以不用改线：
+ *   BEEP_PWM_PIN = TIM8_PWM_MAP1_CH4_C13
+ * 占空比 50% 出声、0 静音；频率 2700Hz 是无源蜂鸣器的谐振点。
+ * 有源蜂鸣器接上去同样会响（只是音色是它自己的），不用改。
+ *
+ *   · 换线：改 BEEP_PWM_PIN，必须选支持 PWM 的定时器口（见 docs/07_引脚表.md）
+ *   · 车上其实是普通 IO / 有源蜂鸣器：BEEP_USE_PWM 改 0，退回给电平的写法，
+ *     这时用 BEEP_GPIO_PIN，低电平响就把 BEEP_ACTIVE_HIGH 改 0
+ *   · 没装蜂鸣器：BEEP_ENABLE 改 0，整个模块变空操作
+ *
  * 响的时长是"进环"和"出环"两档，靠听长短就能分辨：80ms（短）= 进环，180ms（长）= 出环。
+ * 自检：上电"嘀—嘀"两声；串口发 t 再响 200ms，用来单独验证蜂鸣器。
  */
 #define BEEP_ENABLE         1
-#define BEEP_PIN            C13
-#define BEEP_ACTIVE_HIGH    1
+#define BEEP_USE_PWM        1                       /* 1=PWM 方波（无源/有源都响） 0=普通IO */
+#define BEEP_PWM_PIN        TIM8_PWM_MAP1_CH4_C13   /* C13 = TIM8_CH4（重映射） */
+#define BEEP_GPIO_PIN       C13                     /* BEEP_USE_PWM=0 时用这个口 */
+#define BEEP_FREQ           2700                    /* 方波频率(Hz)：无源蜂鸣器谐振点 */
+#define BEEP_ACTIVE_HIGH    1                       /* 仅 BEEP_USE_PWM=0 时有效 */
+#define BEEP_BOOT_MS        70      /* 上电自检：响几声、每声多久(ms)；0=不自检 */
 #define BEEP_MS             80      /* 进环：响多久(ms) */
 #define BEEP_EXIT_MS        180     /* 出环：响多久(ms)，比进环长一点好分辨 */
 

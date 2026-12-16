@@ -6,6 +6,7 @@
 #include "control.h"
 #include "bt_link.h"
 #include "param_store.h"
+#include "bsp_beep.h"
 
 static volatile dbg_mode_t s_mode = DBG_RUN;
 static int      s_csv_on = 1;
@@ -31,6 +32,7 @@ static void dbg_help(void)
     printf(" 0 stop   1 vision-only   2 left wheel   3 right wheel\r\n");
     printf(" 4 both wheels   5 RUN (closed loop)    i send image\r\n");
     printf(" o oscilloscope   p params/stat   c clear stat   h help\r\n");
+    printf(" t beep test (200ms)  — check buzzer wiring\r\n");
     printf("---- wireless (bluetooth) ----\r\n");
     printf(" b telemetry   v image   g size(94x60/188x120)   s src(IPM/RAW)\r\n");
     printf("---- online tuning (must end with Enter) ----\r\n");
@@ -215,6 +217,14 @@ static void dbg_command(uint8 ch)
         case 'c':
             s_stat_frames = 0; s_stat_lost = 0; s_stat_sat = 0; s_stat_err_max = 0.0f;
             printf("[DBG] statistics cleared\r\n");
+            break;
+        case 't':
+        case 'm':
+            /* 蜂鸣器单独自检：听到 200ms 的“嘀”就说明蜂鸣器/接线/驱动都通。
+             * t = 串口/文档里用的名字，m = 上位机工具卡片上那个按钮（鸣）。 */
+            bsp_beep_start(200);
+            printf("[DBG] beep test 200ms (%s)\r\n",
+                   bsp_beep_is_on() ? "on" : "off");
             break;
         case 'p':
             printf("\r\n[PARAM] kp=%.4f kd=%.4f diff=%.2f speed=%.2f turn=%.2f min=%.2f max_steer=%.2f\r\n",
