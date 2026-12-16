@@ -31,8 +31,29 @@ static void exercise(int side, uint32_t start)
         if (ms==2000) frame.evidence=0;
     }
 }
+static void test_entrance_geometry(void)
+{
+    int center[120];
+    for (int y = 0; y < 120; ++y) center[y] = -1;
+    const int arm[5] = {-1, 64, 70, 76, 82};
+    for (int y = 96; y >= 36; y -= 4) center[y] = 94;
+    int stem = ring_stem_continues(center, 36, 96, 4, 94, arm);
+    assert(stem);
+    assert(ring_entrance_side(-1, stem, 0) == -1);
+    assert(ring_entrance_side(1, stem, 0) == 1);
+    assert(ring_entrance_side(1, stem, 1) == 0);
+
+    /* An elbow can expose arc-like samples but ends the forward stem. */
+    assert(!ring_stem_continues(center, 60, 96, 4, 94, arm));
+    center[52] = 60;
+    center[48] = -1;
+    assert(!ring_stem_continues(center, 44, 96, 4, 94, arm));
+    assert(ring_entrance_side(-1, 0, 0) == 0);
+}
+
 int main(void)
 {
+    test_entrance_geometry();
     assert(ring_vision_side(2, 3, 0, 1) == 1);
     assert(ring_vision_side(3, 2, 1, 0) == -1);
     assert(ring_vision_side(4, 3, 1, 1) == 0);

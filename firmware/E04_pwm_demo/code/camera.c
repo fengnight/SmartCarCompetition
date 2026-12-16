@@ -1478,15 +1478,6 @@ void image_process()
         r_center_len = get_right_turn_line(last_start_x, center_end_row, HORIZONTAL_DX, 0);
     }
 
-    /* Publish evidence only. Control owns confirmation and all timers. */
-    if (ring_params.en && !mode && center_x_cnt >= 3 &&
-        m7_0_data.lane_status != LANE_Z_CURVE &&
-        !(l_center_len > 15 && r_center_len > 15) &&
-        center_end_row < 45 && fabsf(avr_err) < 6) {
-        CircleType_t t = circle_process(last_start_x);
-        ring_frame.evidence = t == CIRCLE_TYPE_LEFT ? -1 : t == CIRCLE_TYPE_RIGHT ? 1 : 0;
-    }
-
     //9.获取目标点
     tracked_point = get_full_line(TRACK_FAR_1, TRACK_FAR_2, &tgt_point[0], &tgt_point[1], &exact_len_1, &exact_len_2, l_center_len, r_center_len, start_y);
     
@@ -1528,6 +1519,22 @@ void image_process()
     (void)check_lost_lane(tracked_point);
     ring_frame.tracked = tracked_point;
     ring_frame.corner_row = center_end_row;
+    /* Resolve track elements using this frame before lane hysteresis. */
+    if (tracked_point && !mode) {
+        const int crossing = m7_0_data.lane_status == LANE_CROSS ||
+                             (l_center_len > 15 && r_center_len > 15);
+        if (ring_params.en && !crossing && center_x_cnt >= 3 &&
+            m7_0_data.lane_status != LANE_Z_CURVE &&
+            center_end_row < 45 && fabsf(avr_err) < 6) {
+            CircleType_t type = circle_process(last_start_x);
+            int side = type == CIRCLE_TYPE_LEFT ? -1 : type == CIRCLE_TYPE_RIGHT ? 1 : 0;
+            if (side) {
+                int stem = ring_stem_continues(center_x, center_end_row, start_y,
+                    VERTICAL_DY, last_start_x, side < 0 ? l_searched : r_searched);
+                ring_frame.evidence = ring_entrance_side(side, stem, crossing);
+            }
+        }
+    }
     if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)
         ring_frame.corner = corner_detect(center_x, turn_y, start_y, center_end_row,
             l_center_len, r_center_len, turn_left_end_col, turn_right_end_col);
