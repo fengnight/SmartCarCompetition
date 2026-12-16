@@ -1216,9 +1216,7 @@ CircleType_t circle_process(int start_x)
 
     int left_curve = check_group(l_searched);
     int right_curve = check_group(r_searched);
-    int strong = ring_vision_side(l_valid, r_valid, left_curve, right_curve, 1);
-    ring_frame.strong_evidence = strong != 0;
-    int side = strong ? strong : ring_vision_side(l_valid, r_valid, left_curve, right_curve, 0);
+    int side = ring_vision_side(l_valid, r_valid, left_curve, right_curve);
     return side < 0 ? CIRCLE_TYPE_LEFT : side > 0 ? CIRCLE_TYPE_RIGHT : CIRCLE_TYPE_NONE;
 }
 
@@ -1481,16 +1479,12 @@ void image_process()
     }
 
     /* Publish evidence only. Control owns confirmation and all timers. */
-    /* A nearby entrance can shorten the center line. In that range
-     * circle_process requires more unilateral arc samples. */
     if (ring_params.en && !mode && center_x_cnt >= 3 &&
         m7_0_data.lane_status != LANE_Z_CURVE &&
         !(l_center_len > 15 && r_center_len > 15) &&
-        center_end_row < 68 && fabsf(avr_err) < 12) {
+        center_end_row < 45 && fabsf(avr_err) < 6) {
         CircleType_t t = circle_process(last_start_x);
-        if (ring_frame.strong_evidence ||
-            (center_end_row < 45 && fabsf(avr_err) < 6))
-            ring_frame.evidence = t == CIRCLE_TYPE_LEFT ? -1 : t == CIRCLE_TYPE_RIGHT ? 1 : 0;
+        ring_frame.evidence = t == CIRCLE_TYPE_LEFT ? -1 : t == CIRCLE_TYPE_RIGHT ? 1 : 0;
     }
 
     //9.获取目标点

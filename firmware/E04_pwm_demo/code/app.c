@@ -195,6 +195,9 @@ void app_tick(void)
     consumed = s_frame_count;
     s_cam_ok = s_frame_count && age < CAMERA_TIMEOUT_MS;
     in.valid = s_cam_ok && !in.lost;
+    /* Missing a preview point limits motion immediately. Only the vision
+     * classifier's confirmed loss can start a track-loss stop. */
+    const int recovering_line = s_cam_ok && (in.lost || !frame.tracked);
     int run = s_enabled && dbg_mode() == DBG_RUN;
     if (reset_control || !run) {
         control_init(&s_ctrl);
@@ -205,8 +208,10 @@ void app_tick(void)
         reset_control = 0;
     }
     if (run) {
-        if (s_cam_ok)
-            lost_ms = in.lost || !frame.tracked ? lost_ms + CONTROL_PERIOD_MS : 0;
+        if (!s_cam_ok || !in.lost)
+            lost_ms = 0;
+        else
+            lost_ms += CONTROL_PERIOD_MS;
         if (lost_ms >= TRACK_LOST_STOP_MS || age >= CAMERA_LOST_STOP_MS) {
             /* 告诉上位机是丢线停的还是摄像头断流停的，录制那边要写进事件 */
             s_evt = age >= CAMERA_LOST_STOP_MS ? APP_EVT_STOP_CAM : APP_EVT_STOP_LOST;
@@ -300,7 +305,7 @@ void app_tick(void)
     }
     ring_apply(&in, &ring, &frame);
     corner_tick(&corner, s_ms, run && ring.phase == R_IDLE, &frame, &in);
-    if (lost_ms && (in.ring_cap <= 0.0f || in.ring_cap > TRACK_RECOVERY_CAP))
+    if (recovering_line && (in.ring_cap <= 0.0f || in.ring_cap > TRACK_RECOVERY_CAP))
         in.ring_cap = TRACK_RECOVERY_CAP;
     corner_report = (uint8)(corner.phase | (corner.side < 0 ? 4 : 0));
     s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);

@@ -214,7 +214,7 @@ static uint16 bt_build_telem(uint8 *b)
     ring_state_t rs = app_ring_snapshot();
     o = put_u8(b, o, (uint8)rs.phase);
     o = put_u8(b, o, (uint8)rs.side);
-    o = put_u8(b, o, (uint8)(rs.phase == R_TURN_IN || rs.phase == R_LOOP ? rs.side : 0));
+    o = put_u8(b, o, (uint8)(rs.phase == R_LOOP ? rs.side : 0));
     o = put_u8(b, o, (uint8)ring_frame.evidence);
     o = put_u32(b, o, rs.phase == R_IDLE ? 0 : app_get_ms() - rs.since);
     o = put_u32(b, o, rs.faults);
