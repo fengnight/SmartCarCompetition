@@ -403,6 +403,23 @@ def open_port(port, baud, timeout=0.05):
                     ("WriteTotalTimeoutConstant", wintypes.DWORD)]
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # 显式声明参数类型：64 位下 HANDLE 是 8 字节，按默认 int 传会被截断，
+    # 表现是偶发 SetCommState/ReadFile 失败、只收到 0 字节。
+    _H = wintypes.HANDLE
+    _D = wintypes.DWORD
+    _LPD = ctypes.POINTER(wintypes.DWORD)
+    k32.SetCommState.argtypes = [_H, ctypes.POINTER(DCB)]
+    k32.SetCommState.restype = wintypes.BOOL
+    k32.BuildCommDCBW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(DCB)]
+    k32.BuildCommDCBW.restype = wintypes.BOOL
+    k32.SetCommTimeouts.argtypes = [_H, ctypes.POINTER(COMMTIMEOUTS)]
+    k32.SetCommTimeouts.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [_H, ctypes.c_void_p, _D, _LPD, ctypes.c_void_p]
+    k32.ReadFile.restype = wintypes.BOOL
+    k32.WriteFile.argtypes = [_H, ctypes.c_void_p, _D, _LPD, ctypes.c_void_p]
+    k32.WriteFile.restype = wintypes.BOOL
+    k32.PurgeComm.argtypes = [_H, _D]
+    k32.CloseHandle.argtypes = [_H]
     name = chr(92) * 2 + "." + chr(92) + port
     k32.CreateFileW.restype = wintypes.HANDLE
     h = k32.CreateFileW(name, 0x80000000 | 0x40000000, 0, None, 3, 0, None)
@@ -423,7 +440,10 @@ def open_port(port, baud, timeout=0.05):
         raise RuntimeError("串口参数设置失败")
     if not k32.SetCommState(h, ctypes.byref(dcb)):
         raise RuntimeError("SetCommState 失败")
-    to = COMMTIMEOUTS(0xFFFFFFFF, 0, 0, 0, 0)
+    # 读：MAXDWORD + 总超时 0 = 有就返回、没有立刻返回（不阻塞界面线程）
+    # 写：总超时 200ms —— 蓝牙没连上/对端不在时，输出缓冲塞满会让 WriteFile
+    #     无限阻塞，整个串口线程就卡死在那一次 write 上，表现就是"一直收不到数据"。
+    to = COMMTIMEOUTS(0xFFFFFFFF, 0, 0, 0, 200)
     k32.SetCommTimeouts(h, ctypes.byref(to))
     k32.PurgeComm(h, 0x0001 | 0x0002)
 
@@ -437,7 +457,9 @@ def open_port(port, baud, timeout=0.05):
         def write(self, data):
             b = ctypes.create_string_buffer(bytes(data), len(data))
             put = wintypes.DWORD(0)
-            k32.WriteFile(h, b, len(data), ctypes.byref(put), None)
+            ok = k32.WriteFile(h, b, len(data), ctypes.byref(put), None)
+            if not ok or put.value != len(data):
+                raise RuntimeError("串口写超时 —— 蓝牙对端不在（模块没连上/车没上电）")
             return put.value
 
         def close(self):
@@ -606,6 +628,70 @@ def dir_text(v):
 # ----------------------------------------------------------------------
 # 控制台模式
 # ----------------------------------------------------------------------
+def run_probe(port, baud, seconds=6.0):
+    """链路体检：只收不解，把「到底收到什么」摊开看。
+
+    用来区分四种情况：
+      · 一个字节都没有        → 没连对串口 / 车没上电 / 蓝牙没配对
+      · 只有 ASII 文本        → 车在跑，但二进制链路没开（发 B 之前就断了/没发出去）
+      · 有 A5 5A 但 CRC 坏    → 波特率不一致 / 丢字节（蓝牙链路质量差）
+      · 帧头+帧都对           → 链路没问题，问题在界面
+    """
+    p = open_port(port, baud)
+    print("已打开 %s @%d，先发 x b v B V 打开链路…" % (port, baud))
+    time.sleep(0.25)
+    for ch in b"xbvBV":
+        try:
+            p.write(bytes([ch]))
+        except Exception as e:
+            print("写命令 %r 失败：%r" % (chr(ch), e))
+        time.sleep(0.12)
+
+    parser = Parser()
+    raw = bytearray()
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        try:
+            data = p.read(4096)
+        except Exception as e:
+            print("读串口异常：%r" % (e,))
+            break
+        if not data:
+            continue
+        raw += data
+        for _ in parser.feed(data):
+            pass
+        if len(raw) > 240000:
+            break
+    p.close()
+
+    total = len(raw)
+    hdr = raw.count(b"\xa5\x5a")
+    print("\n—— 体检结果（%.1f 秒）——" % seconds)
+    print("收到总字节：%d" % total)
+    print("帧头 A5 5A：%d 处   完整帧：%d   坏帧：%d" % (hdr, parser.frames, parser.bad))
+    if total:
+        head = bytes(raw[:96])
+        print("开头 96 字节：")
+        print("  hex: " + " ".join("%02X" % c for c in head))
+        print("  txt: " + "".join(chr(c) if 32 <= c < 127 else "." for c in head))
+        txt = bytes(x for x in raw if 32 <= x < 127).decode("ascii", "ignore")
+        sample = [ln for ln in txt.splitlines() if ln.strip()][:5]
+        if sample:
+            print("文本行（车端 printf）：")
+            for ln in sample:
+                print("  | " + ln[:70])
+    print()
+    if parser.frames > 0:
+        print("结论：链路正常，能解出 %d 个完整帧。界面还显示『没有完整帧』的话，是界面/线程的问题，把这份输出发我。" % parser.frames)
+    elif total == 0:
+        print("结论：一个字节都没收到。查：① 选的 COM 口是不是车的蓝牙口（设备管理器 → 端口）② 车有没有上电、蓝牙模块灯闪不闪 ③ 端口是不是被串口助手占着。")
+    elif hdr:
+        print("结论：收到帧头但解不出来 —— 大概率波特率不一致（车 115200 / 上位机 %d）或蓝牙丢字节。试试把波特率改成 460800 / 230400 再跑一次。" % baud)
+    else:
+        print("结论：只收到文本，没收到二进制帧。说明车在跑、串口通，'B' 命令没生效或被冲掉了 —— 再跑一次；还不行看车端有没有打印 [BT] link ON。")
+
+
 def run_console(port, baud, csv_path, seconds):
     p = open_port(port, baud)
     print("已打开 %s @%d —— Ctrl+C 结束" % (port, baud))
@@ -1640,11 +1726,23 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             lines = ("① 小车通电，蓝牙模块灯闪\n"
                      "② 电脑蓝牙里配对（会出现一个 COM 口）\n"
                      "③ 右上角选 COM 口 → 点『连接』")
+        elif parser.frames == 0 and parser.bytes_in == 0:
+            head = "串口开了，但一个字节都没收到"
+            lines = ("· 选的 COM 口是不是车的蓝牙口（设备管理器 → 端口）\n"
+                     "· 车有没有上电？蓝牙模块灯闪不闪？\n"
+                     "· 端口被串口助手 / 逐飞助手占着？\n"
+                     "· 命令行体检：py tools\\bt_monitor.py COMx --probe")
+        elif parser.frames == 0 and parser.bad > 0:
+            head = "收到 %d 字节，帧都校验失败（坏帧 %d）" % (parser.bytes_in, parser.bad)
+            lines = ("· 波特率不一致？（车 115200 / 工具 / 蓝牙模块三边要一样）\n"
+                     "· 蓝牙链路丢字节：靠近一点、换 460800 试试\n"
+                     "· 命令行体检：py tools\\bt_monitor.py COMx --probe")
         elif parser.frames == 0:
-            head = "收到 %d 字节，但没有完整帧" % parser.bytes_in
-            lines = ("· 波特率不一致？（工具 / 固件 / 蓝牙模块要一样）\n"
-                     "· 车上没在发二进制帧（烧的是老固件？）\n"
-                     "· 串口被串口助手 / 逐飞助手占着？")
+            head = "收到 %d 字节，但找不到帧头" % parser.bytes_in
+            lines = ("· 只收到车端 printf 文本，二进制链路没打开\n"
+                     "· 点『连接』重发一次（工具会自动发 x b v B V）\n"
+                     "· 看车端串口有没有打印 [BT] link ON\n"
+                     "· 命令行体检：py tools\\bt_monitor.py COMx --probe")
         elif st.images == 0:
             head = "数值帧在走，图像没来"
             lines = ("· 车上图像没开：点底部『图像 开/关』或按 v\n"
@@ -2703,6 +2801,9 @@ def main(argv):
     ap.add_argument("--csv", default="bt_log.csv")
     ap.add_argument("--imgdir", default="bt_img")
     ap.add_argument("--no-gui", action="store_true")
+    ap.add_argument("--probe", action="store_true",
+                    help="链路体检：只收不解，打印收到的字节/帧头/坏帧，判断卡在哪")
+    ap.add_argument("--seconds-probe", type=float, default=6.0)
     ap.add_argument("--seconds", type=int, default=0)
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--gui-test", action="store_true", help="只检查界面能否构建，不弹窗")
@@ -2714,6 +2815,17 @@ def main(argv):
 
     if a.selftest:
         selftest()
+        return
+
+    if a.probe:
+        if not a.port:
+            ports = list_ports()
+            if not ports:
+                print("没有串口")
+                return
+            print("没给端口，用第一个：", ports[0])
+            a.port = ports[0]
+        run_probe(a.port, a.baud, a.seconds_probe)
         return
 
     if a.no_gui:
