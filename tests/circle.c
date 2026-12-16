@@ -1,6 +1,7 @@
 #include <assert.h>
 #include "control.h"
 #include "common_var.h"
+#include "ring_vision.h"
 
 static void exercise(int side, uint32_t start)
 {
@@ -10,7 +11,7 @@ static void exercise(int side, uint32_t start)
     control_init(&st);
     for (unsigned ms=0; ms<=2800; ms+=5) {
         int fresh = ms%20 == 0;
-        if (ms >= 1600) frame.left = frame.right = -1;
+        if (ms >= 1400) frame.left = frame.right = -1;
         ring_tick(&s, start+ms, 1, fresh, &frame);
         control_input_t in = {0};
         in.updated = fresh;
@@ -19,19 +20,25 @@ static void exercise(int side, uint32_t start)
         ring_apply(&in,&s,&frame);
         control_output_t out = control_update(&st,&g_control_params,&in,.005f);
         if (ms < 100) assert(s.phase==R_CONFIRM && !in.circle_bias);
-        else if (ms < 500) {
+        else if (ms < 300) {
             assert(s.phase==R_TURN_IN && side*(out.wheel_l-out.wheel_r)>0);
             assert(out.speed<=ring_params.speed);
-        } else if (ms < 1600) {
+        } else if (ms < 1400) {
             assert(s.phase==R_LOOP && side*in.cam_err==18 && !in.circle_bias);
-        } else if (ms==1640) assert(s.phase==R_EXIT && !ring_mode);
-        if (ms==1940) assert(s.phase==R_COOLDOWN);
-        if (ms==2740) assert(s.phase==R_IDLE && !s.faults);
+        } else if (ms==1440) assert(s.phase==R_EXIT && !ring_mode);
+        if (ms==1740) assert(s.phase==R_COOLDOWN);
+        if (ms==2540) assert(s.phase==R_IDLE && !s.faults);
         if (ms==2000) frame.evidence=0;
     }
 }
 int main(void)
 {
+    assert(ring_vision_side(2, 3, 0, 1, 0) == 1);
+    assert(ring_vision_side(3, 2, 1, 0, 0) == -1);
+    assert(ring_vision_side(4, 3, 1, 0, 0) == 0);
+    assert(ring_vision_side(1, 4, 0, 1, 1) == 1);
+    assert(ring_vision_side(1, 3, 0, 1, 1) == 0);
+    assert(ring_vision_side(1, 4, 0, 0, 1) == 0);
     exercise(-1,0);
     exercise(1,UINT32_MAX-200);
     ring_state_t s={0};
@@ -50,12 +57,14 @@ int main(void)
     f.evidence=0;
     ring_tick(&intermittent,140,1,1,&f);
     ring_tick(&intermittent,160,1,1,&f);
-    assert(intermittent.phase==R_IDLE);
+    assert(intermittent.phase==R_CONFIRM);
+    ring_tick(&intermittent,210,1,0,&f);
+    assert(intermittent.phase==R_IDLE && intermittent.reason==R_REASON_EVIDENCE_GAP);
     f.evidence=-1;
     for (int i=0;i<600;i++) ring_tick(&s,20*i,1,1,&f);
     assert(s.phase==R_IDLE && s.blocked && s.faults==1 && !ring_mode);
     ring_tick(&s,12000,0,0,&f);
-    ring_tick(&s,12020,1,1,&f);
+    ring_tick(&s,12055,1,1,&f);
     ring_tick(&s,12120,1,0,&f);
     assert(s.phase==R_CONFIRM);
     f.evidence=1;
