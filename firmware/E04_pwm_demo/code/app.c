@@ -18,7 +18,7 @@ uint8 app_corner_report(void) { return corner_report; }
 static ring_state_t ring;
 static volatile ring_frame_t published;
 static volatile control_input_t sample;
-static volatile int auto_mode, reset_control;
+static volatile int reset_control;
 static uint32 consumed, lost_ms;
 ring_state_t app_ring_snapshot(void)
 {
@@ -166,7 +166,6 @@ void app_camera_task(void)
         sample.cam_err = m7_0_data.cam_err;
         sample.lane_status = m7_0_data.lane_status;
         sample.lost = m7_0_data.lost_lane_flag != 0;
-        auto_mode = m7_0_data.RUN_MODE == RUN_MODE_AUTO;
         s_last_frame_ms = s_ms;
         s_frame_count++;
         interrupt_global_enable(mask);
@@ -206,10 +205,11 @@ void app_tick(void)
         reset_control = 0;
     }
     if (run) {
-        lost_ms = in.lost || !frame.tracked ? lost_ms + CONTROL_PERIOD_MS : 0;
-        if (lost_ms >= 300 || age >= CAMERA_LOST_STOP_MS) {
+        if (s_cam_ok)
+            lost_ms = in.lost || !frame.tracked ? lost_ms + CONTROL_PERIOD_MS : 0;
+        if (lost_ms >= TRACK_LOST_STOP_MS || age >= CAMERA_LOST_STOP_MS) {
             /* 告诉上位机是丢线停的还是摄像头断流停的，录制那边要写进事件 */
-            s_evt = (lost_ms >= 300) ? APP_EVT_STOP_LOST : APP_EVT_STOP_CAM;
+            s_evt = age >= CAMERA_LOST_STOP_MS ? APP_EVT_STOP_CAM : APP_EVT_STOP_LOST;
             s_enabled = run = 0;
             reset_control = 1;
             s_out = (control_output_t){0};
@@ -299,7 +299,9 @@ void app_tick(void)
         return;
     }
     ring_apply(&in, &ring, &frame);
-    corner_tick(&corner, s_ms, auto_mode && ring.phase == R_IDLE, &frame, &in);
+    corner_tick(&corner, s_ms, run && ring.phase == R_IDLE, &frame, &in);
+    if (lost_ms && (in.ring_cap <= 0.0f || in.ring_cap > TRACK_RECOVERY_CAP))
+        in.ring_cap = TRACK_RECOVERY_CAP;
     corner_report = (uint8)(corner.phase | (corner.side < 0 ? 4 : 0));
     s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);
 

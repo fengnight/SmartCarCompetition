@@ -158,7 +158,7 @@ control_output_t control_update(control_state_t *st,
 
     /* 误差越大越慢（入弯前提前减速） */
     speed -= p->speed_err_gain * (fabsf(st->err_f) / 100.0f);
-    speed = clampf(speed, p->min_speed, p->base_speed);
+    speed = clampf(speed, fminf(p->min_speed, p->base_speed), p->base_speed);
 
     /* 速度变化率限制：不允许一拍之内从 0 跳到满，保护齿轮 */
     float max_delta = p->speed_slew * dt;
@@ -173,6 +173,10 @@ control_output_t control_update(control_state_t *st,
     if (in->circle_bias && in->valid)
         steer = clampf(in->circle_bias, -p->steer_max, p->steer_max);
     float d = steer * p->diff_gain;
+    /* Keep the inner wheel moving through ordinary and right-angle bends.
+     * Ring entry and tracking keep their separately tuned differential. */
+    if (in->lane_status != LANE_CIRCLE)
+        d = clampf(d, -0.70f, 0.70f);
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);
 

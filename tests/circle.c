@@ -31,8 +31,31 @@ static void exercise(int side, uint32_t start)
         if (ms==2000) frame.evidence=0;
     }
 }
+static void test_inner_wheel(int side)
+{
+    control_state_t state;
+    control_init(&state);
+    control_params_t params = g_control_params;
+    params.diff_gain = 1.5f;
+    control_input_t in = {0};
+    in.valid = 1;
+    in.circle_bias = side * params.steer_max;
+    in.lane_status = side < 0 ? LANE_LEFT_TURN : LANE_RIGHT_TURN;
+    control_output_t out = control_update(&state, &params, &in, 0.005f);
+    float inner = side < 0 ? out.wheel_l : out.wheel_r;
+    float outer = side < 0 ? out.wheel_r : out.wheel_l;
+    assert(inner > 0.0f && inner < outer);
+    assert(inner >= 0.299f * out.speed);
+
+    in.lane_status = LANE_CIRCLE;
+    out = control_update(&state, &params, &in, 0.005f);
+    assert((side < 0 ? out.wheel_l : out.wheel_r) == 0.0f);
+}
+
 int main(void)
 {
+    test_inner_wheel(-1);
+    test_inner_wheel(1);
     assert(ring_vision_side(2, 3, 0, 1, 0) == 1);
     assert(ring_vision_side(3, 2, 1, 0, 0) == -1);
     assert(ring_vision_side(4, 3, 1, 0, 0) == 0);

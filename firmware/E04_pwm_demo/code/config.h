@@ -47,6 +47,8 @@
 #define APP_RC_TIMEOUT_MS    400    /* 遥控：多久没收到新指令就自动停车（断链保护） */
 #define CAMERA_TIMEOUT_MS    150    /* 多久没新图就认为摄像头超时 */
 #define CAMERA_LOST_STOP_MS  500    /* 超时多久直接停车 */
+#define TRACK_LOST_STOP_MS   650    /* 新图仍在，但连续丢线后锁停 */
+#define TRACK_RECOVERY_CAP   0.16f  /* 短暂丢线的归一化速度上限 */
 #define START_DELAY_MS       3000   /* 上电延时启动（安全） */
 
 /* ---------------- 调试 ---------------- */
