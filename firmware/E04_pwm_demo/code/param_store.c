@@ -372,10 +372,11 @@ void param_store_init(void)
 void param_store_task(void)
 {
     param_store_line_idle();
-    if (!s_dirty || app_is_enabled()) return;
-    if (app_get_ms() - s_dirty_ms >= PARAM_AUTOSAVE_MS) {
-        if (param_store_flush() != 0) s_dirty_ms = app_get_ms();
-    }
+
+    /* 这里不再定时写 Flash（以前停 1.5 秒就擦一页，擦写太频繁）。
+     * 参数改动只在 RAM 里生效，屏幕上的 * 一直亮着；真正落盘由
+     * param_store_flush() 在发车前做一次（dbg_set_mode 里、使能电机之前）。
+     * 想立刻存也可以发 S。 */
 }
 
 /* ============================================================
