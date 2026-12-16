@@ -36,7 +36,9 @@ static void dbg_help(void)
     printf("---- online tuning (must end with Enter) ----\r\n");
     printf(" ? list all   P<name>=<val> set   S save   L load   R reset\r\n");
     printf("   e.g.  Pkp=0.021   Pvbase=0.55   P#3=0.0008\r\n");
-    printf("   changed params auto-save to Flash 1.5s after the car stops\r\n");
+    printf("   changed params are saved to Flash once before the next start\r\n");
+    printf("---- RC drive (must end with Enter) ----\r\n");
+    printf(" D<fwd>,<turn>  ints -100..100   D100,0 fwd   D-60,20 back+right\r\n");
     printf("--------------------------------------\r\n");
 }
 
@@ -67,6 +69,10 @@ void dbg_set_mode(dbg_mode_t m)
     if ((m == DBG_STOP) || (m == DBG_VISION)) {
         app_set_enable(0);
     } else {
+        /* 发车前把在线调的参数落盘：整趟只擦写这一次。
+         * 必须排在 app_set_enable(1) 前面 —— 擦一页几十毫秒，
+         * 等电机使能了再写会拖住 5ms 控制中断。 */
+        if (m == DBG_RUN && !app_is_enabled()) (void)param_store_flush();
         app_set_enable(1);
     }
 }
@@ -117,8 +123,74 @@ static void dbg_send_image(void)
 #endif
 }
 
+/* ---------------- 遥控命令行（上位机图传里手动开车） ----------------
+ * D<前进>,<转向>，回车结束，两个数都是 -100~100 的整数：
+ *   D100,0     全速前进
+ *   D-60,20    六成速度倒车 + 稍微右转
+ *   D0,-100    原地左转
+ * 用整数解析是为了不链接浮点 scanf（nano 库要额外配）。解析后交给
+ * app_manual_set()，它会切到 DBG_MANUAL 并给电机上电；固件里还有
+ * APP_RC_TIMEOUT_MS 断链保护，上位机不发了车会自己停下来。 */
+static char  s_drv[20];
+static uint8 s_drv_n;
+
+static int dbg_parse_int(const char **pp, int *out)
+{
+    const char *p = *pp;
+    int neg = 0, v = 0, n = 0;
+
+    while (*p == ' ') p++;
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; n++; }
+    if (!n) return 0;
+    *out = neg ? -v : v;
+    *pp  = p;
+    return 1;
+}
+
+static void dbg_drive_apply(void)
+{
+    const char *p = s_drv;
+    int v, w;
+
+    if (*p == 'D' || *p == 'd') p++;
+    if (!dbg_parse_int(&p, &v)) return;
+    while (*p == ',' || *p == ' ' || *p == '\t') p++;
+    if (!dbg_parse_int(&p, &w)) w = 0;
+
+    if (v >  100) v =  100;
+    if (v < -100) v = -100;
+    if (w >  100) w =  100;
+    if (w < -100) w = -100;
+
+    bt_link_flush();                    /* 别让文本插进二进制帧中间 */
+    app_manual_set((float)v / 100.0f, (float)w / 100.0f);
+}
+
+/* 返回 1 = 这个字节属于遥控命令行（已经吃掉） */
+static int dbg_drive_feed(uint8 ch)
+{
+    if (ch == '\r' || ch == '\n') {
+        if (!s_drv_n) return 0;
+        s_drv[s_drv_n] = '\0';
+        s_drv_n = 0;
+        dbg_drive_apply();
+        return 1;
+    }
+    if (!s_drv_n) {
+        if (ch != 'D' && ch != 'd') return 0;   /* 不是遥控命令，交给别人 */
+        s_drv[0] = (char)ch;
+        s_drv_n  = 1;
+        return 1;
+    }
+    if (s_drv_n < (uint8)(sizeof(s_drv) - 1)) s_drv[s_drv_n++] = (char)ch;
+    return 1;
+}
+
 static void dbg_command(uint8 ch)
 {
+    /* 遥控命令行优先：D 开头、回车结尾；被它吃掉的字节不再往下走 */
+    if (dbg_drive_feed(ch)) return;
     /* 调参命令行（? / P / S / L / R 开头，以回车结尾）优先；
      * 这个字节被命令行吃掉就直接返回，不影响下面那些单字符命令。 */
     if (param_store_line_feed(ch)) return;
@@ -169,6 +241,21 @@ void dbg_task(void)
 
     /* 0. 先把上一拍没发完的无线帧发一点点，别堵住后续 */
     bt_link_task();
+
+    /* 0.5 运行事件：发车/停车（含丢线锁停）打一行文本，上位机据此自动录制 */
+    {
+        uint8 ev = app_evt_take();
+        if (ev) {
+            bt_link_flush();
+            switch (ev) {
+            case APP_EVT_GO:         printf("@EVT GO\r\n");        break;
+            case APP_EVT_STOP_USER:  printf("@EVT STOP USER\r\n"); break;
+            case APP_EVT_STOP_LOST:  printf("@EVT STOP LOST\r\n"); break;
+            case APP_EVT_STOP_CAM:   printf("@EVT STOP CAM\r\n");  break;
+            default: break;
+            }
+        }
+    }
 
     /* 1. 处理串口命令 */
     n = debug_read_ring_buffer(buf, sizeof(buf));

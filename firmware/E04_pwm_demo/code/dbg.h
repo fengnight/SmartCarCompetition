@@ -24,7 +24,8 @@ typedef enum {
     DBG_TEST_LEFT,      /* 左轮正转测试 */
     DBG_TEST_RIGHT,     /* 右轮正转测试 */
     DBG_TEST_BOTH,      /* 两轮同转测试 */
-    DBG_RUN             /* 正常闭环 */
+    DBG_RUN,            /* 正常闭环 */
+    DBG_MANUAL          /* 遥控：按上位机给的前进/转向直接驱动两轮 */
 } dbg_mode_t;
 
 void       dbg_init(void);

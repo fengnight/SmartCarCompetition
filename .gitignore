@@ -27,3 +27,6 @@ tools/__pycache__/
 
 # 自发测试产物
 tools/_bt_selftest.png
+
+# 在线调参的上位机存档（本地数据）
+params/

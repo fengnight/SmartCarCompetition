@@ -10,7 +10,9 @@
  *
  *   1) 一张参数表（s_desc）统管「控制参数 + 视觉参数」，
  *      屏幕调参、蓝牙调参、Flash 存取都走这一张表，加参数只改一处。
- *   2) 调完自动保存：车停着、1.5 秒没有新改动 → 自动写进 Flash 最后一页。
+ *   2) 发车前保存：平时改参数只进 RAM，屏幕底部亮一个 * 标记；
+ *      下次按 M 发车（倒计时到点、使能电机之前）才写一次 Flash。
+ *      一整趟只擦写一次 —— Flash 经不起原来那种定时反复擦写。
  *   3) 上电自动读回：Flash 里有合法记录就覆盖编译默认值；
  *      记录坏了/没写过 → 用编译默认值（不会把车搞到跑不起来）。
  *
@@ -39,7 +41,7 @@ typedef struct {
 } param_desc_t;
 
 void  param_store_init(void);      /* 上电：抓默认值 + 从 Flash 读回 */
-void  param_store_task(void);      /* 主循环：自动保存（去抖 + 停车才写） */
+void  param_store_task(void);      /* 主循环：只服务蓝牙命令行，不写 Flash */
 
 int   param_store_count(void);
 const param_desc_t *param_store_at(int i);
@@ -47,6 +49,7 @@ float param_store_value(int i);
 int   param_store_set(int i, float v);   /* 1=改了 0=没变 -1=越界索引 */
 
 int   param_store_save(void);      /* 立刻写 Flash，0=成功 */
+int   param_store_flush(void);     /* 发车前调用：有改动才写（0=已存/无需存） */
 int   param_store_load(void);      /* 从 Flash 读，0=成功 */
 void  param_store_defaults(void);  /* 恢复编译默认值 */
 

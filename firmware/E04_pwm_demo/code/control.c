@@ -160,9 +160,13 @@ control_output_t control_update(control_state_t *st,
     speed -= p->speed_err_gain * (fabsf(st->err_f) / 100.0f);
     speed = clampf(speed, p->min_speed, p->base_speed);
 
-    /* 速度变化率限制：不允许一拍之内从 0 跳到满，保护齿轮 */
-    float max_delta = p->speed_slew * dt;
-    speed = clampf(speed, st->speed_last - max_delta, st->speed_last + max_delta);
+    /* Asymmetric slew: accelerate slowly, decelerate fast (2026-12 实车调参).
+     * Symmetric slew let speed jump 0.28<->0.55 whenever the lane class flickered,
+     * which surged the car and doubled the steering gain -- a direct cause of the
+     * straight-line weaving. Now up = 0.5x of speed_slew, down = 2x. */
+    float max_up   = 0.5f * p->speed_slew * dt;
+    float max_down = 2.0f * p->speed_slew * dt;
+    speed = clampf(speed, st->speed_last - max_down, st->speed_last + max_up);
     if (in->ring_cap > 0 && speed > in->ring_cap) speed = in->ring_cap;
     st->speed_last = speed;
 

@@ -77,9 +77,6 @@ static const param_desc_t s_desc[] = {
 #define PS_MAX          40
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
-#ifndef PARAM_AUTOSAVE_MS
-#define PARAM_AUTOSAVE_MS   1500
-#endif
 
 typedef struct {
     uint32 magic;
@@ -233,6 +230,33 @@ int param_store_save(void)
     return ok ? 0 : -1;
 }
 
+/* 发车前落盘：只在这一刻写 Flash。
+ * 没有改动就什么都不做（不擦不写），车在跑的时候也拒绝写。
+ * 返回 0 = 已保存或本来就不用存；-1 = 车在跑，跳过；-2 = 写失败。 */
+int param_store_flush(void)
+{
+    if (!s_dirty) return 0;
+
+    if (app_is_enabled()) {          /* 擦一页几十毫秒，绝不能拖住 5ms 控制中断 */
+        bt_link_flush();
+        printf("[PS] flush skipped: car is running\r\n");
+        return -1;
+    }
+
+    if (param_store_save() == 0) {
+        bt_link_flush();
+        /* 保留 @AUTOSAVE 这个前缀：上位机 bt_monitor.py 靠它清“未保存”状态 */
+        printf("@AUTOSAVE ok %d\r\n", PS_N);
+        printf("[PS] saved before start (%lu ms after last edit)\r\n",
+               (unsigned long)(app_get_ms() - s_dirty_ms));
+        return 0;
+    }
+    bt_link_flush();
+    printf("@AUTOSAVE fail\r\n");
+    printf("[PS] save FAILED\r\n");
+    return -2;
+}
+
 int param_store_load(void)
 {
     const ps_record_t *p = (const ps_record_t *)PS_PAGE_ADDR;
@@ -347,32 +371,17 @@ void param_store_init(void)
 
 void param_store_task(void)
 {
-    uint32 now;
+    param_store_line_idle();     /* 只服务蓝牙命令行 */
 
-    param_store_line_idle();
-
+    /* 这里不再定时写 Flash（原来 1.5 秒没改动就擦一页，擦写太频繁）。
+     * 参数改动只在 RAM 里生效，屏幕上的 * 一直在；真正落盘由
+     * param_store_flush() 在发车前做一次。 */
     if (!s_dirty) return;
 
-    now = app_get_ms();
-    if ((uint32)(now - s_dirty_ms) < (uint32)PARAM_AUTOSAVE_MS) return;
-
-    /* 车在跑的时候不写 Flash：擦一页要几十毫秒，控制中断会被拖住。
-     * 等停下来（0/1 模式或按 M 停车）再写，值一直在 RAM 里生效。 */
-    if (app_is_enabled()) {
-        if (!s_warned) {
-            s_warned = 1;
-            bt_link_flush();
-            printf("[PS] params changed, will auto-save after STOP\r\n");
-        }
-        return;
-    }
-
-    if (param_store_save() == 0) {
+    if (app_is_enabled() && !s_warned) {
+        s_warned = 1;
         bt_link_flush();
-        printf("@AUTOSAVE ok %d\r\n", PS_N);
-    } else {
-        bt_link_flush();
-        printf("@AUTOSAVE fail\r\n");
+        printf("[PS] changed while running: active now, saved before next start\r\n");
     }
 }
 

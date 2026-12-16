@@ -108,9 +108,42 @@ void app_init(void)
     dbg_init();
 }
 
+/* ---------------- 遥控（上位机图传里手动开车） ----------------
+ * v = 前进(-1~1)，w = 转向(-1~1，正 = 右转)。
+ * 收到指令就自动切到 DBG_MANUAL 并给电机上电；超过 APP_RC_TIMEOUT_MS
+ * 没有新指令就当断链，目标清零（车停下），避免遥控器一掉线车一直跑。 */
+static float  s_rc_v;
+static float  s_rc_w;
+static uint32 s_rc_ms;
+
+/* 运行事件：只留一条，主循环取走；中断里只写这一个字节。 */
+static volatile uint8 s_evt;
+
+uint8 app_evt_take(void)
+{
+    uint8 e = s_evt;
+    s_evt = APP_EVT_NONE;
+    return e;
+}
+
+void app_manual_set(float v, float w)
+{
+    if (v >  1.0f) v =  1.0f;
+    if (v < -1.0f) v = -1.0f;
+    if (w >  1.0f) w =  1.0f;
+    if (w < -1.0f) w = -1.0f;
+    s_rc_v  = v;
+    s_rc_w  = w;
+    s_rc_ms = s_ms;
+    if (dbg_mode() != DBG_MANUAL) dbg_set_mode(DBG_MANUAL);
+}
+
 void app_set_enable(int enable)
 {
-    if (s_enabled != !!enable) reset_control = 1;
+    if (s_enabled != !!enable) {
+        reset_control = 1;
+        s_evt = enable ? APP_EVT_GO : APP_EVT_STOP_USER;
+    }
     s_enabled = enable ? 1 : 0;
     if (!s_enabled) {
         bsp_motor_stop();
@@ -175,6 +208,8 @@ void app_tick(void)
     if (run) {
         lost_ms = in.lost || !frame.tracked ? lost_ms + CONTROL_PERIOD_MS : 0;
         if (lost_ms >= 300 || age >= CAMERA_LOST_STOP_MS) {
+            /* 告诉上位机是丢线停的还是摄像头断流停的，录制那边要写进事件 */
+            s_evt = (lost_ms >= 300) ? APP_EVT_STOP_LOST : APP_EVT_STOP_CAM;
             s_enabled = run = 0;
             reset_control = 1;
             s_out = (control_output_t){0};
@@ -223,6 +258,7 @@ void app_tick(void)
             bsp_motor_set(s_duty_l, s_duty_r);
             return;
         case DBG_RUN:
+        case DBG_MANUAL:
             break;
         default:
             bsp_motor_stop();
@@ -235,6 +271,29 @@ void app_tick(void)
         s_duty_l = s_duty_r = 0;
         control_init(&s_ctrl);
         s_out = (control_output_t){0};
+        return;
+    }
+
+    /* 5. 遥控：不跑视觉闭环，直接把前进/转向差速给两轮。
+     *    l = v + w, r = v - w，两轮各自可以正反转，所以能前进、后退、
+     *    原地转（v=0, w=±1）和边走边转（v、w 同时非 0）。
+     *    断链超过 APP_RC_TIMEOUT_MS 就把目标清零，车停在原地。 */
+    if (dbg_mode() == DBG_MANUAL) {
+        float v = s_rc_v, w = s_rc_w;
+        float l, r, al, ar, mx;
+        if ((uint32)(s_ms - s_rc_ms) > APP_RC_TIMEOUT_MS) { v = 0.0f; w = 0.0f; }
+        l = v + w;
+        r = v - w;
+        al = (l < 0.0f) ? -l : l;
+        ar = (r < 0.0f) ? -r : r;
+        mx = (al > ar) ? al : ar;
+        if (mx > 1.0f) { l /= mx; r /= mx; }   /* 超 100% 就等比缩，保持左右比例 */
+        s_duty_l = (int)(l * 10000.0f);
+        s_duty_r = (int)(r * 10000.0f);
+        bsp_motor_set(s_duty_l, s_duty_r);
+        s_out = (control_output_t){0};
+        s_out.wheel_l = l;
+        s_out.wheel_r = r;
         return;
     }
     ring_apply(&in, &ring, &frame);

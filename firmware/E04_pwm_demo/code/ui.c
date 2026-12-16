@@ -110,7 +110,7 @@ static void ui_status(void)
              (double)app_get_speed(), app_get_duty_l() / 100, app_get_duty_r() / 100);
     screen_line(2, s_txt);
 
-    /* 末尾 * 表示“有改动还没存进 Flash”，停稳后会自己消失 */
+    /* 末尾 * 表示“有改动还没存进 Flash”：下次按 M 发车时写一次，写完就消失 */
     screen_line(3, param_store_dirty() ? "M GO UDLR AB  *" : "M GO UDLR AB   ");
 }
 

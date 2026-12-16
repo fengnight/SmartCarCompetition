@@ -1354,6 +1354,50 @@ Search_intension_t circle_search_intension = SERACH_INTENSION_NORMOL;
  * @brief 图像处理函数,负责处理的逻辑
  */
 // 【每帧入口】从图像搜线、分类并计算预瞄误差，结果写入共享数据 m7_0_data。
+/* Lane-class hysteresis. get_full_line() only needs one frame's search branch to
+ * flip for lane_status to change a whole step (vertical -> LONG_STRAIGHT, short-line
+ * extrapolation -> SHORT, horizontal search -> LEFT/RIGHT_TURN). One noisy frame was
+ * enough to report a corner on a straight, and control then moved speed a whole step.
+ * Publish a class only after it repeats LANE_HOLD_FRAMES consecutive frames.
+ * LANE_UNKNOWN is published immediately: control uses it as "no line this frame",
+ * and delaying it would let the decaying cam_err pass as a valid error. */
+#define LANE_HOLD_FRAMES 3
+
+static LaneStatus_t lane_stabilize(LaneStatus_t raw)
+{
+    static LaneStatus_t s_held = LANE_UNKNOWN;  /* class currently published */
+    static LaneStatus_t s_cand = LANE_UNKNOWN;  /* class being counted */
+    static uint8_t      s_cnt  = 0;             /* consecutive frames of s_cand */
+
+    if (raw == s_held) {          /* unchanged: drop the candidate */
+        s_cand = raw;
+        s_cnt  = 0;
+        return s_held;
+    }
+    if (raw == LANE_UNKNOWN) {    /* lost / undecidable: take effect at once */
+        s_held = s_cand = raw;
+        s_cnt  = 0;
+        return raw;
+    }
+    /* Coming back from "no line": accept at once, otherwise every single lost
+     * frame would stretch the blind window by up to 2 extra frames. */
+    if (s_held == LANE_UNKNOWN) {
+        s_held = s_cand = raw;
+        s_cnt  = 0;
+        return raw;
+    }
+    if (raw == s_cand) {
+        if (++s_cnt >= LANE_HOLD_FRAMES) {  /* enough consecutive frames: accept */
+            s_held = raw;
+            s_cnt  = 0;
+        }
+    } else {                      /* new candidate: restart the count */
+        s_cand = raw;
+        s_cnt  = 1;
+    }
+    return s_held;
+}
+
 void image_process()
 {
     binary_clear();
@@ -1493,6 +1537,9 @@ void image_process()
     // 【输出更新】检查跟踪状态，随后置 cam_err_updated 通知读取方。
     //丢线处理
     (void)check_lost_lane(tracked_point);
+    /* Lane-class hysteresis. Must stay after check_lost_lane: the dead-line logic
+     * needs this frame's raw classification. */
+    m7_0_data.lane_status = lane_stabilize(m7_0_data.lane_status);
     ring_frame.tracked = tracked_point;
     ring_frame.corner_row = center_end_row;
     if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)

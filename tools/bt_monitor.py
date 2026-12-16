@@ -911,14 +911,36 @@ class Recorder:
     """行车记录仪：一次运行一个文件夹，存 画面帧 + 数值 + 事件 + 回放网页"""
 
     def __init__(self, root_dir="records"):
-        self.dir = os.path.abspath(os.path.join(
-            root_dir, time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (time.time_ns() // 1000000 % 1000)))
+        root = os.path.abspath(root_dir)
+        os.makedirs(root, exist_ok=True)
+        # 文件夹名前面加三位流水号：001_… 002_…，按名字排序就是按时间排序，
+        # 一眼看出哪个是最新的，不用去比后面那串时间戳。
+        seq = 1
+        try:
+            for name in os.listdir(root):
+                if len(name) > 4 and name[:3].isdigit() and name[3] == "_":
+                    seq = max(seq, int(name[:3]) + 1)
+        except OSError:
+            pass
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (time.time_ns() // 1000000 % 1000)
+        self.dir = os.path.join(root, "%03d_%s" % (seq, stamp))
+        self.name = os.path.basename(self.dir)
+        self.root = root
         self.fdir = os.path.join(self.dir, "frames")
         os.makedirs(self.fdir, exist_ok=True)
+        # 根目录留一个 latest.txt，永远指向最后/正在录的那个文件夹
+        try:
+            with open(os.path.join(root, "latest.txt"), "w", encoding="utf-8") as f:
+                f.write(self.name + "\n")
+        except OSError:
+            pass
         self.rows = []
         self.events = []
         self.n = 0
         self.t0 = time.time()
+        self.t_end = None
+        self.params = []
+        self.stop_reason = ""
         self.telem_path = os.path.join(self.dir, "telemetry.csv")
         # 文件一直开着：以前每帧开关一次文件，Windows 上 10 次/秒的 open/close 很拖速度
         self._fh = open(self.telem_path, "w", newline="", encoding="utf-8")
@@ -954,7 +976,35 @@ class Recorder:
         self.rows.append(row)
         self.n += 1
 
+    def set_reason(self, reason):
+        """停车原因：USER=手动 / LOST=丢线锁停 / CAM=摄像头断流锁停"""
+        self.stop_reason = reason or ""
+        names = {"USER": "手动停车",
+                 "LOST": "丢线自动锁停",
+                 "CAM": "摄像头断流自动锁停"}
+        self.ev("停车原因：%s（%s）" % (names.get(reason, reason or "未知"), reason or "-"))
+
+    def save_params(self, items):
+        """把发车这一刻的整车参数存下来，事后能对上“这趟用的是哪套参数”"""
+        if not items:
+            return None
+        path = os.path.join(self.dir, "params_start.csv")
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            wr = csv.writer(f)
+            wr.writerow(["name", "value", "min", "max", "default", "dot"])
+            for it in items:
+                wr.writerow([it["name"],
+                             fmt_val(it["val"], it["dot"]),
+                             fmt_val(it["min"], it["dot"]),
+                             fmt_val(it["max"], it["dot"]),
+                             fmt_val(it["def"], it["dot"]),
+                             it["dot"]])
+        self.params = [dict(it) for it in items]
+        self.ev("发车参数存档 %d 项 -> params_start.csv" % len(self.params))
+        return path
+
     def finish(self):
+        self.t_end = time.time()
         try:
             self.ev("结束记录，共 %d 帧" % self.n)
             try:
@@ -966,6 +1016,16 @@ class Recorder:
             html = PLAYBACK_HTML.replace("__DATA__", json.dumps(self.rows, ensure_ascii=False))
             with open(os.path.join(self.dir, "playback.html"), "w", encoding="utf-8") as f:
                 f.write(html)
+            # 一份机读的摘要：谁最新、录了多久、为什么停、用的哪套参数
+            with open(os.path.join(self.dir, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"name": self.name,
+                           "start": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.t0)),
+                           "end": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.t_end)),
+                           "seconds": round(self.t_end - self.t0, 1),
+                           "frames": self.n,
+                           "stop_reason": self.stop_reason,
+                           "params": {it["name"]: it["val"] for it in self.params}},
+                          f, ensure_ascii=False, indent=1)
         except Exception as e:
             _log("结束记录出错: %r" % (e,))
         return self.dir
@@ -1151,6 +1211,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         "scanning_ports": False, "conn_key": "", "ph_key": None,
         "pend": {}, "last_param_save": 0.0, "alive": True,
         "params": ParamModel(param_dir), "param_win": None,
+        "auto_rec": record_on, "rec_want_params": False, "remote": None,
         "param_rebuild_fn": None, "param_rebuild": False, "param_msg_lbl": None,
         "img_ms": [], "errors": [],
     }
@@ -1349,8 +1410,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
 
         if ui["rec"] is not None:
             ui["rec"].ev("串口重新打开 " + op["port"])
-        elif record_on and not op["retry"]:
-            start_rec()
+        # 不再“一连上就录”：改成发车（@EVT GO）自动开始、停车（@EVT STOP）自动结束。
+        # 想关掉自动录制用 --no-record；手动录还是点底部的『录制』按钮。
         _log("已连接 %s @%d" % (op["port"], op["baud"]))
 
     def do_connect():
@@ -1674,24 +1735,51 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             ui["rec_fid"] = -1
             ui["rec_t0"] = time.time()
             ui["rec_n"] = 0
+            ui["rec_want_params"] = True
             paint_rec(True)
             if ui["link"] is not None:
                 ui["rec"].ev("连接 %s @%d" % (ui["port"], ui["baud"]))
-            set_tip("开始录制：%s" % os.path.basename(ui["rec"].dir), "ok")
+            # 顺手要一份整车参数：@PEND 回来时存成 params_start.csv
+            send("?")
+            set_tip("开始录制：%s" % ui["rec"].name, "ok")
         except Exception as e:
             _log("启动录制失败: %r" % (e,))
             set_tip("开始录制失败：%s" % e, "err")
 
-    def stop_rec():
+    def stop_rec(reason=None):
         rec = ui["rec"]
         ui["rec"] = None
+        ui["rec_want_params"] = False
         paint_rec(False)
         set_text(rec_info, "")
         if rec is None:
             return
+        if reason:
+            rec.set_reason(reason)
         d = rec.finish()
         _log("记录保存到 " + d)
         set_tip("记录已保存：%s（可直接打开 playback.html 回放）" % d, "ok")
+
+    def on_evt(ev):
+        """车端运行事件：@EVT GO / @EVT STOP USER|LOST|CAM"""
+        ev = (ev or "").upper()
+        if ev == "GO":
+            if ui["rec"] is None and ui["auto_rec"]:
+                start_rec()
+                set_tip("发车：自动开始录制", "ok")
+            elif ui["rec"] is not None:
+                ui["rec"].ev("发车 @EVT GO")
+            return
+        if ev.startswith("STOP"):
+            reason = ev[4:].strip() or "USER"
+            names = {"USER": "手动停车",
+                     "LOST": "丢线自动锁停",
+                     "CAM": "摄像头断流自动锁停"}
+            if ui["rec"] is not None:
+                stop_rec(reason)
+                set_tip("停车：%s —— 录制已结束并保存" % names.get(reason, reason), "info")
+            else:
+                set_tip("停车：%s" % names.get(reason, reason), "info")
 
     def toggle_rec():
         if ui["rec"] is not None:
@@ -1708,6 +1796,146 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 set_tip("记录目录：%s" % os.path.abspath(target), "info")
         except Exception as e:
             set_tip("打不开目录：%s（路径 %s）" % (e, target), "err")
+
+    # ================= 遥控驾驶（图传里手动开车） =================
+    # 协议：D<前进>,<转向>\r\n，两个整数 -100~100（车端 dbg.c 里解析）。
+    # 车端有 APP_RC_TIMEOUT_MS=400ms 断链保护，这里 80ms 重发一次。
+    rc = {"win": None, "held": set(), "job": None, "spd": 60, "trn": 50, "lbl": None}
+
+    def rc_vec():
+        v = 0.0
+        if "W" in rc["held"]:
+            v = rc["spd"] / 100.0
+        elif "S" in rc["held"]:
+            v = -rc["spd"] / 100.0
+        w = 0.0
+        if "D" in rc["held"]:
+            w = rc["trn"] / 100.0
+        elif "A" in rc["held"]:
+            w = -rc["trn"] / 100.0
+        return v, w
+
+    def rc_push():
+        v, w = rc_vec()
+        send("D%d,%d\r\n" % (int(round(v * 100)), int(round(w * 100))))
+        if rc["lbl"] is not None:
+            set_text(rc["lbl"], "前进 %+d%%   转向 %+d%%" % (int(round(v * 100)), int(round(w * 100))))
+
+    def rc_tick():
+        if rc["win"] is None:
+            return
+        rc_push()
+        rc["job"] = rc["win"].after(80, rc_tick)
+
+    def rc_press(k):
+        rc["held"].add(k)
+        rc_push()
+
+    def rc_release(k):
+        rc["held"].discard(k)
+        rc_push()
+
+    def rc_stop(_e=None):
+        rc["held"].clear()
+        rc_push()
+
+    def rc_close():
+        if rc["job"] is not None:
+            try:
+                rc["win"].after_cancel(rc["job"])
+            except Exception:
+                pass
+            rc["job"] = None
+        rc["held"].clear()
+        send("D0,0\r\n")
+        send("0")                 # 顺手回停车模式，别让车一直留在遥控模式
+        if rc["win"] is not None:
+            rc["win"].destroy()
+        rc["win"] = None
+        set_tip("遥控已关闭，已发停车", "info")
+
+    def open_remote():
+        if rc["win"] is not None:
+            rc["win"].lift()
+            rc["win"].focus_force()
+            return
+        win = tk.Toplevel(root)
+        win.title("遥控驾驶")
+        win.configure(bg=PAGE)
+        rc["win"] = win
+        win.protocol("WM_DELETE_WINDOW", rc_close)
+
+        label(win, "遥控驾驶", size=13, bold=True).pack(anchor="w", padx=z(16), pady=(z(12), z(2)))
+        label(win, "W 前进 · S 后退 · A 左转 · D 右转 · 空格停（先点一下窗口再按键）",
+              fg=MUTED, size=9).pack(anchor="w", padx=z(16))
+
+        pad = tk.Frame(win, bg=PAGE)
+        pad.pack(padx=z(16), pady=z(10))
+
+        def pad_btn(text, key):
+            b = button(pad, text, lambda: None)
+            b.bind("<ButtonPress-1>", lambda e, k=key: rc_press(k))
+            b.bind("<ButtonRelease-1>", lambda e, k=key: rc_release(k))
+            b.bind("<Leave>", lambda e, k=key: rc_release(k), add="+")
+            return b
+
+        pad_btn("▲ 前进 W", "W").grid(row=0, column=1, padx=z(2), pady=z(2))
+        pad_btn("◀ 左转 A", "A").grid(row=1, column=0, padx=z(2), pady=z(2))
+        button(pad, "■ 停 空格", rc_stop).grid(row=1, column=1, padx=z(2), pady=z(2))
+        pad_btn("右转 D ▶", "D").grid(row=1, column=2, padx=z(2), pady=z(2))
+        pad_btn("▼ 后退 S", "S").grid(row=2, column=1, padx=z(2), pady=z(2))
+
+        def scale_row(text, lo, hi, cur, cb):
+            box = tk.Frame(win, bg=PAGE)
+            box.pack(fill="x", padx=z(16), pady=(z(4), 0))
+            label(box, text, fg=MUTED, size=9, bg=PAGE).pack(side="left")
+            sc = tk.Scale(box, from_=lo, to=hi, orient="horizontal", length=z(180),
+                          bg=PAGE, fg=FGTXT, troughcolor="#0b1117", highlightthickness=0,
+                          bd=0, sliderrelief="flat", showvalue=True)
+            sc.set(cur)
+            sc.config(command=lambda v: cb(int(float(v))))
+            sc.pack(side="left", padx=z(8))
+            return sc
+
+        def set_spd(v):
+            rc["spd"] = v
+            rc_push()
+
+        def set_trn(v):
+            rc["trn"] = v
+            rc_push()
+
+        scale_row("速度 %", 20, 100, rc["spd"], set_spd)
+        scale_row("转向 %", 20, 100, rc["trn"], set_trn)
+
+        rc["lbl"] = label(win, "前进 +0%   转向 +0%", fg=ACC, size=10, mono=True)
+        rc["lbl"].pack(anchor="w", padx=z(16), pady=(z(8), z(0)))
+        label(win, "图传先按 g 切到 94×60，画面才跟得上；车端 400ms 收不到指令会自动停。",
+              fg=MUTED, size=9, wrap=z(360)).pack(anchor="w", padx=z(16), pady=(z(6), z(4)))
+
+        tk.Button(win, text="关闭遥控（停车）", command=rc_close, bg="#1d2a36", fg="#ffb3ad",
+                  relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                  padx=z(12), pady=z(6), font=(UI, 9, "bold")).pack(padx=z(16), pady=(z(4), z(14)))
+
+        def on_key_down(e):
+            k = e.keysym.lower()
+            if k in ("w", "a", "s", "d"):
+                rc_press(k.upper())
+            elif k in ("space", "return"):
+                rc_stop()
+            elif k == "escape":
+                rc_close()
+
+        def on_key_up(e):
+            k = e.keysym.lower()
+            if k in ("w", "a", "s", "d"):
+                rc_release(k.upper())
+
+        win.bind("<KeyPress>", on_key_down)
+        win.bind("<KeyRelease>", on_key_up)
+        win.focus_force()
+        rc["job"] = win.after(80, rc_tick)
+        set_tip("遥控已打开：W/S 前后，A/D 转向，空格停", "ok")
 
     # ================= 画面 =================
     def zoom_factor():
@@ -2148,9 +2376,16 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             ui["img_ts"].append(now)
             del ui["img_ts"][:-20]
         for line in parser.take_lines():
+            if line.startswith("@EVT "):
+                on_evt(line[5:].strip())      # 发车/停车事件 → 自动录制
+                continue
             if pm.on_line(line):
                 if line.startswith("@PEND"):
                     ui["param_rebuild"] = True
+                    if ui["rec_want_params"]:
+                        ui["rec_want_params"] = False
+                        if ui["rec"] is not None:
+                            ui["rec"].save_params([x for x in pm.items if x])
                 if (line.startswith("@SAVE") or line.startswith("@AUTOSAVE")) and "ok" in line:
                     pm.save_local(tag=True)
 
@@ -2354,6 +2589,11 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         b = button(g_mode, "%s %s" % (text, ch), lambda c=ch: send(c))
         b.pack(side="left", padx=(0, z(4)))
         mode_btns[ch] = b
+
+    g_rc = group("遥控")
+    rc_btn = button(g_rc, "遥控驾驶  F2", lambda: open_remote())
+    rc_btn.pack(side="left", padx=(0, z(4)))
+    root.bind("<F2>", lambda e: open_remote())
 
     g_img = group("图像")
     img_btn = button(g_img, "图像 开/关  v", lambda: send("v"))

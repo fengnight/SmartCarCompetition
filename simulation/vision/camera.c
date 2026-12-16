@@ -1354,6 +1354,25 @@ Search_intension_t circle_search_intension = SERACH_INTENSION_NORMOL;
  * @brief 图像处理函数,负责处理的逻辑
  */
 // 【每帧入口】从图像搜线、分类并计算预瞄误差，结果写入共享数据 m7_0_data。
+/* Lane-class hysteresis: publish a class only after LANE_HOLD_FRAMES
+ * consecutive frames. LANE_UNKNOWN takes effect immediately. */
+#define LANE_HOLD_FRAMES 3
+
+static LaneStatus_t lane_stabilize(LaneStatus_t raw)
+{
+    static LaneStatus_t s_held = LANE_UNKNOWN;
+    static LaneStatus_t s_cand = LANE_UNKNOWN;
+    static uint8_t      s_cnt  = 0;
+
+    if (raw == s_held) { s_cand = raw; s_cnt = 0; return s_held; }
+    if (raw == LANE_UNKNOWN) { s_held = s_cand = raw; s_cnt = 0; return raw; }
+    if (s_held == LANE_UNKNOWN) { s_held = s_cand = raw; s_cnt = 0; return raw; }
+    if (raw == s_cand) {
+        if (++s_cnt >= LANE_HOLD_FRAMES) { s_held = raw; s_cnt = 0; }
+    } else { s_cand = raw; s_cnt = 1; }
+    return s_held;
+}
+
 void image_process()
 {
     binary_clear();
@@ -1493,6 +1512,7 @@ void image_process()
     // 【输出更新】检查跟踪状态，随后置 cam_err_updated 通知读取方。
     //丢线处理
     (void)check_lost_lane(tracked_point);
+    m7_0_data.lane_status = lane_stabilize(m7_0_data.lane_status);
     ring_frame.tracked = tracked_point;
     ring_frame.corner_row = center_end_row;
     if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)
