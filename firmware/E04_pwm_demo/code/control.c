@@ -170,7 +170,10 @@ control_output_t control_update(control_state_t *st,
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
     float steer = st->steer_cmd;
-    int active_turn = in->circle_bias != 0.0f && in->valid;
+    /* 环岛/直角弯打角是定时开环动作，不跟随视觉有效性：
+     * 车头一甩，线本来就会丢一两帧，这时若撤掉打角，PD 会按旧误差
+     * 往反方向打，实车上就是入环时来回甩、进得很不稳。 */
+    int active_turn = in->circle_bias != 0.0f;
     if (active_turn)
         steer = clampf(in->circle_bias, -p->steer_max, p->steer_max);
     float d = steer * p->diff_gain;
@@ -196,11 +199,18 @@ control_output_t control_update(control_state_t *st,
 void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f)
 {
     in->circle_bias = in->ring_cap = 0;
-    if (s->phase < R_TURN_IN || s->phase > R_EXIT) return;
+    /* 确认阶段就开始限速：打角是按 rspeed 附近的车速标定的，
+     * 等到 R_TURN_IN 才减速，高速冲进来同样的时序会多走一截。 */
+    if (s->phase < R_CONFIRM || s->phase > R_EXIT) return;
     in->ring_cap = ring_params.speed;
-    if (!in->valid || !f->tracked) return;
-    in->lane_status = LANE_CIRCLE;
+    if (s->phase < R_TURN_IN) return;          /* 确认阶段只限速，不打角 */
+
+    /* 入环打角先给出去，再看这一帧有没有线：打角是定时开环的，
+     * 丢一两帧线不应该让它停掉，否则 PD 会抢方向。 */
     if (s->phase == R_TURN_IN) in->circle_bias = s->side * ring_params.steer;
+
+    if (!in->valid || !f->tracked) return;     /* 环内贴内边线才必须线有效 */
+    in->lane_status = LANE_CIRCLE;
     if (s->phase == R_LOOP) {
         int x = s->side < 0 ? f->left : f->right;
         if (x >= 0 && !f->straight)

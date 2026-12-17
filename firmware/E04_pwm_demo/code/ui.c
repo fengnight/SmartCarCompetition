@@ -7,6 +7,7 @@
 #include "control.h"
 #include "common_var.h"
 #include "param_store.h"
+#include "ring_ctrl.h"
 
 /* ============================================================
  * ui.c —— 开局启停 + 现场调参
@@ -33,6 +34,64 @@ static uint8  s_dirty = 1;        /* 1 = 参数区要重画 */
 static uint32 s_tlast;            /* 上次刷状态行 */
 static uint32 s_start_at;         /* 非 0 = 正在倒计时 */
 static char   s_txt[20];
+
+/* ---------------- 环岛调试（没有串口时，屏幕就是唯一的眼睛） ----------------
+ * 每趟按 M 起跑时清零，跑完停车后 row3 显示：
+ *   E04R2L G00110010
+ *   E04 = 这趟一共多少帧认出环岛候选（正常应该有几十）
+ *   R2  = 环岛状态机相位（0 空闲 1 确认中 2 入环打角 3 环内 4 出环 5 冷却）
+ *   L/R = 入环方向
+ *   G   = 8 道判定的失败情况，1 = 这道没过，从左到右是 bit7..bit0
+ *         （bit 定义见 ring_ctrl.h 的 R_GATE_xxx） */
+static int    s_ring_ev;          /* 候选帧计数 */
+static int    s_ring_dbg;         /* 出现过的失败门位（按位或） */
+static int    s_ring_phase;       /* 最近一次非空闲相位 */
+static int    s_ring_side;        /* 最近一次入环方向 */
+static int    s_ring_run_prev;    /* 上一轮是否在跑，用于检测起跑沿 */
+static int    s_ring_reason;      /* 最近一次撤销的原因码 */
+static int    s_ring_hits;        /* 最近一次打角/环内的命中数 */
+static int    s_ring_miss;        /* 最近一次确认阶段的丢帧数 */
+static uint32 s_ring_faults;      /* 已看到的撤销次数，用于捕获新原因 */
+static uint32 s_ring_frames;      /* 上一次统计到的视觉帧号 */
+
+static void ui_ring_track(void)
+{
+    uint32 fc = app_get_frames();
+    int running;
+    ring_state_t rs;
+
+    if (fc == s_ring_frames) return;      /* 没有新图，不重复计数 */
+    s_ring_frames = fc;
+
+    running = app_is_enabled();
+    if (running && !s_ring_run_prev) {    /* 新的一趟，清零 */
+        s_ring_ev = 0;
+        s_ring_dbg = 0;
+        s_ring_phase = 0;
+        s_ring_side = 0;
+        s_ring_reason = 0;
+        s_ring_hits = 0;
+        s_ring_miss = 0;
+    }
+    s_ring_run_prev = running;
+
+    if (ring_frame.evidence) ++s_ring_ev;
+    s_ring_dbg |= ring_frame.dbg;
+
+    rs = app_ring_snapshot();
+    if (rs.phase != R_IDLE) {
+        s_ring_phase = (int)rs.phase;
+        s_ring_side = rs.side;
+    }
+    if (rs.phase >= R_TURN_IN && rs.phase <= R_EXIT) {
+        s_ring_hits = rs.hits;
+        s_ring_miss = rs.miss;
+    }
+    if (rs.faults != s_ring_faults) {     /* 新的撤销：记下原因码 */
+        s_ring_faults = rs.faults;
+        s_ring_reason = (int)rs.reason;
+    }
+}
 
 static void ui_adjust(float d)
 {
@@ -110,8 +169,30 @@ static void ui_status(void)
              (double)app_get_speed(), app_get_duty_l() / 100, app_get_duty_r() / 100);
     screen_line(2, s_txt);
 
-    /* 末尾 * 表示“有改动还没存进 Flash”：下次按 M 发车时写一次，写完就消失 */
-    screen_line(3, param_store_dirty() ? "M GO UDLR AB  *" : "M GO UDLR AB   ");
+    /* row3：默认是按键提示（末尾 * = 有改动还没存进 Flash）；
+     * 这趟只要出现过环岛候选或进过环岛相位，就改显示环岛调试信息，
+     * 一直保留到下次按 M 起跑。 */
+    if (s_ring_ev || s_ring_phase) {
+        int d = s_ring_dbg;
+        /* 两页轮换，每 2 秒换一次，停车看两页就够：
+         *   页A E04R2L G00110010 = 候选帧 / 相位 / 方向 / 门位
+         *   页B RS7 F3 H1 M1     = 撤销原因 / 撤销次数 / 命中 / 丢帧 */
+        if ((now / 2000u) & 1u) {
+            snprintf(s_txt, sizeof(s_txt), "RS%d F%u H%d M%d",
+                     s_ring_reason, (unsigned)(s_ring_faults > 99u ? 99u : s_ring_faults),
+                     s_ring_hits > 9 ? 9 : s_ring_hits, s_ring_miss > 9 ? 9 : s_ring_miss);
+        } else {
+            /* E04R2L G00110010 = 16 字符，竖屏刚好一屏宽 */
+            snprintf(s_txt, sizeof(s_txt), "E%02dR%d%s G%d%d%d%d%d%d%d%d",
+                     s_ring_ev > 99 ? 99 : s_ring_ev, s_ring_phase,
+                     s_ring_side < 0 ? "L" : s_ring_side > 0 ? "R" : "-",
+                     (d >> 7) & 1, (d >> 6) & 1, (d >> 5) & 1, (d >> 4) & 1,
+                     (d >> 3) & 1, (d >> 2) & 1, (d >> 1) & 1, d & 1);
+        }
+        screen_line(3, s_txt);
+    } else {
+        screen_line(3, param_store_dirty() ? "M GO UDLR AB  *" : "M GO UDLR AB   ");
+    }
 }
 
 /* 参数区：屏高减 4 行，光标走出去就跟着滚 */
@@ -144,6 +225,8 @@ void ui_task(void)
     if (k) ui_key(k);
 
     now = app_get_ms();
+
+    ui_ring_track();               /* 每张新图统计一次环岛候选/门位 */
 
     /* 倒计时到点 → 真正启动 */
     if (s_start_at && (int32)(now - s_start_at) >= 0) {

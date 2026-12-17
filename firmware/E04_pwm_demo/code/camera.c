@@ -1519,21 +1519,51 @@ void image_process()
     (void)check_lost_lane(tracked_point);
     ring_frame.tracked = tracked_point;
     ring_frame.corner_row = center_end_row;
-    /* Resolve track elements using this frame before lane hysteresis. */
-    if (tracked_point && !mode) {
-        const int crossing = m7_0_data.lane_status == LANE_CROSS ||
-                             (l_center_len > 15 && r_center_len > 15);
-        if (ring_params.en && !crossing && center_x_cnt >= 3 &&
-            m7_0_data.lane_status != LANE_Z_CURVE &&
-            center_end_row < 45 && fabsf(avr_err) < 6) {
-            CircleType_t type = circle_process(last_start_x);
-            int side = type == CIRCLE_TYPE_LEFT ? -1 : type == CIRCLE_TYPE_RIGHT ? 1 : 0;
-            if (side) {
-                int stem = ring_stem_continues(center_x, center_end_row, start_y,
-                    VERTICAL_DY, last_start_x, side < 0 ? l_searched : r_searched);
-                ring_frame.evidence = ring_entrance_side(side, stem, crossing);
+    /* Resolve track elements using this frame before lane hysteresis.
+     * 改动 1：dbg 逐位记录这一帧是哪道门没过（停车后显示在屏上）。
+     * 改动 2：一次认出就保持 RING_HOLD_FRAMES 帧，别让单帧闪断把确认打断。 */
+    {
+        static int s_hold = 0;
+        static int s_side = 0;
+        int dbg = 0;
+
+        if (tracked_point && !mode) {
+            const int crossing = m7_0_data.lane_status == LANE_CROSS ||
+                                 (l_center_len > 15 && r_center_len > 15);
+
+            if (!ring_params.en) dbg |= R_GATE_DISABLED;
+            if (crossing) dbg |= R_GATE_CROSS;
+            if (center_x_cnt < 3) dbg |= R_GATE_FEW;
+            if (m7_0_data.lane_status == LANE_Z_CURVE) dbg |= R_GATE_ZCURVE;
+            if (center_end_row >= 45) dbg |= R_GATE_FAR;
+            if (fabsf(avr_err) >= 6.0f) dbg |= R_GATE_ERR;
+
+            if (!dbg) {
+                CircleType_t type = circle_process(last_start_x);
+                int side = type == CIRCLE_TYPE_LEFT ? -1 : type == CIRCLE_TYPE_RIGHT ? 1 : 0;
+                if (!side) dbg |= R_GATE_ARC;
+                else {
+                    int stem = ring_stem_continues(center_x, center_end_row, start_y,
+                        VERTICAL_DY, last_start_x, side < 0 ? l_searched : r_searched);
+                    if (!stem) dbg |= R_GATE_STEM;
+                    else {
+                        s_side = side;
+                        s_hold = RING_HOLD_FRAMES;
+                    }
+                }
             }
+        } else {
+            s_hold = 0;   /* 丢线 / 环内单边搜线时不保持旧候选 */
         }
+
+        if (s_hold > 0) {
+            ring_frame.evidence = s_side;
+            --s_hold;
+        }
+        /* 只有和环岛相关的帧才记门位：相位非空闲、或这一帧有候选、
+         * 或这一帧所有门都过了。普通直道上的零碎失败不再累计，
+         * 否则屏幕上的 G 永远是 1111…，读不出东西。 */
+        ring_frame.dbg = (ring_active || s_hold > 0 || dbg == 0) ? dbg : 0;
     }
     if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)
         ring_frame.corner = corner_detect(center_x, turn_y, start_y, center_end_row,

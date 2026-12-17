@@ -3,12 +3,16 @@
 ring_params_t ring_params = {1,100,400,1100,300,800,7000,6,0.75f,0.32f};
 ring_frame_t ring_frame;
 volatile int ring_mode;
+volatile int ring_active;
 
 static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
 {
     s->phase = phase;
     s->since = now;
     s->hits = 0;
+    s->miss = 0;
+    s->seen = 0;
+    ring_active = (phase != R_IDLE) ? 1 : 0;
     ring_mode = phase == R_LOOP ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
 }
@@ -63,23 +67,34 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         break;
     case R_CONFIRM:
         if (!fresh) break;
-        if (side != s->side) {
-            s->reason = !f->tracked ? R_REASON_NO_TRACK :
-                        side ? R_REASON_OPPOSITE : R_REASON_EVIDENCE_GAP;
-            enter(s, R_IDLE, now);
-        } else {
+        if (side == s->side) {
+            s->miss = 0;
             ++s->hits;
             if (elapsed >= (uint32_t)p->conf_ms)
                 enter(s, R_TURN_IN, now);
+        } else if (s->miss < 1) {
+            /* 允许丢 1 帧再确认：入口处车头一晃、光斑一闪、阈值临界都会让
+             * 候选闪断一帧。以前一掉帧就整段作废（reason=5 证据中断），
+             * 实车上几乎永远凑不够连续帧，所以进不了环。
+             * 计时不补贴：since 保持原值，确认时间照常累计。 */
+            ++s->miss;
+        } else {
+            s->reason = !f->tracked ? R_REASON_NO_TRACK :
+                        side ? R_REASON_OPPOSITE : R_REASON_EVIDENCE_GAP;
+            enter(s, R_IDLE, now);
         }
         break;
     case R_TURN_IN:
         if (fresh) {
+            if (f->tracked) s->seen = 1;   /* 这一相里到底有没有看见过线 */
             if (f->tracked && edge >= 0 && !f->straight) ++s->hits;
             else s->hits = 0;
         }
         if (elapsed >= (uint32_t)p->turn_ms) {
-            if (s->hits >= 2) enter(s, R_LOOP, now);
+            /* 打角甩头时丢一两帧是常态，只看"最后有没有连续 2 帧"几乎每圈
+             * 都会判失败（reason 7），然后 PD 立刻抢方向、车就来回甩。
+             * 改成：这一相里见过线就认。 */
+            if (s->hits >= 2 || s->seen) enter(s, R_LOOP, now);
             else abort_ring(s, now, R_REASON_NO_INNER_EDGE);
         }
         break;
