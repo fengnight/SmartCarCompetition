@@ -67,6 +67,8 @@ def build_args(toolchain):
         "-fsigned-char", "-ffunction-sections", "-fdata-sections", "-fno-common",
         "-pedantic", "-Wunused", "-Wuninitialized", "-Wall", "-g",
     ]
+    for path in [str(FW.parent), FW.parent.as_posix()]:
+        args.append("-fdebug-prefix-map=" + path + "=.")
     for d in INCLUDE_DIRS:
         args += ["-I", str((FW / d).resolve()).replace("\\", "/")]
 
@@ -75,7 +77,7 @@ def build_args(toolchain):
         for f in sorted((FW / d).iterdir()):
             if f.suffix.lower() in (".c", ".s"):
                 sources.append(str(f).replace("\\", "/"))
-    args += sources
+    args += ["../" + pathlib.Path(src).relative_to(FW).as_posix() for src in sources]
 
     args += [
         "-T", str(FW / "libraries/sdk/Ld/Link.ld").replace("\\", "/"),
@@ -128,7 +130,7 @@ def main():
     hexf = OUT / "E04_pwm_demo.hex"
     subprocess.run([str(objcopy), "-O", "ihex",
                     str(OUT / "E04_pwm_demo.elf"), str(hexf)],
-                   cwd=str(OUT), check=False)
+                   cwd=str(OUT), check=True)
 
     tail = log.read_text(encoding="utf-8", errors="replace").splitlines()
     print("\n".join(tail[-8:]))

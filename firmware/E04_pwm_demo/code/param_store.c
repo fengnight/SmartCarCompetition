@@ -1,5 +1,4 @@
 #include "ring_ctrl.h"
-#include "corner.h"
 #include "zf_common_headfile.h"
 #include "config.h"
 #include "app.h"
@@ -48,41 +47,17 @@ static const param_desc_t s_desc[] = {
     { "nbreak", &n_break_area,         1, 1.000f,  0.000f,  4.000f,   1.0000f, 1.0000f, 0 },
     { "tratio", &track_ratio,          0, 0.2000f, 0.0000f, 1.0000f,  0.0100f, 0.1000f, 2 },
     { "ring_en", &ring_params.en, 1, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0 },
-    { "rconf", &ring_params.conf_ms, 1, 100.0f, 40.0f, 300.0f, 5.0f, 20.0f, 0 },
-    { "rturn", &ring_params.turn_ms, 1, 400.0f, 250.0f, 700.0f, 10.0f, 50.0f, 0 },
-    { "rloop", &ring_params.loop_ms, 1, 1100.0f, 600.0f, 2500.0f, 20.0f, 100.0f, 0 },
-    { "rexit", &ring_params.exit_ms, 1, 300.0f, 150.0f, 600.0f, 10.0f, 50.0f, 0 },
+    { "rturn", &ring_params.turn_ms, 1, 450.0f, 250.0f, 700.0f, 10.0f, 50.0f, 0 },
     { "rcool", &ring_params.cool_ms, 1, 800.0f, 300.0f, 2000.0f, 20.0f, 100.0f, 0 },
-    { "rmax", &ring_params.max_ms, 1, 7000.0f, 4000.0f, 7000.0f, 100.0f, 500.0f, 0 },
-    { "roff", &ring_params.offset_px, 1, 12.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
+    { "roff", &ring_params.offset_px, 1, 6.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
     { "rsteer", &ring_params.steer, 0, 0.75f, 0.3f, 0.85f, 0.01f, 0.05f, 2 },
     { "rspeed", &ring_params.speed, 0, 0.32f, 0.10f, 0.45f, 0.01f, 0.05f, 2 },
-    { "corn_en", &corner_params.enabled, 1, 1, 0, 1, 1, 1, 0 },
-    { "corn_ms", &corner_params.limit_ms, 1, 420, 100, 650, 10, 50, 0 },
-    { "corn_v", &corner_params.speed, 0, 0.30f, 0.15f, 0.45f, 0.01f, 0.05f, 2 },
-    { "corn_k", &corner_params.steer, 0, 0.68f, 0.2f, 0.85f, 0.01f, 0.05f, 2 },
-    /* 追加在表尾：老记录按索引读，新增项取默认值，不会打乱已存参数 */
-    { "rloopk", &ring_params.loop_k, 0, 0.90f, 0.00f, 1.50f, 0.05f, 0.10f, 2 },
-    { "rexitk", &ring_params.exit_k, 0, -0.60f, -1.50f, 1.50f, 0.05f, 0.10f, 2 },
-    /* v7：入口抗误触发 + 环内第一个顶点。默认值 = 老行为，先看数据再动。 */
-    { "rentryn", &ring_params.entry_n, 1, 1.0f, 1.0f, 5.0f, 1.0f, 1.0f, 0 },
-    { "rapexms", &ring_params.apex_ms, 1, 0.0f, 0.0f, 1500.0f, 50.0f, 200.0f, 0 },
-    { "rapexk", &ring_params.apex_k, 0, 0.00f, 0.00f, 1.50f, 0.05f, 0.20f, 2 },
-    /* v8：打角收手判据。rtmin 抬到 250，rdone 要求"主线被甩过去 45px" */
-    { "rtmin", &ring_params.turn_min_ms, 1, 250.0f, 150.0f, 600.0f, 10.0f, 50.0f, 0 },
-    { "rdone", &ring_params.done_px, 0, 45.0f, 0.0f, 90.0f, 1.0f, 5.0f, 1 },
-    /* v9：入口门可调（看屏幕 NM 行再放宽）+ 假环判定 */
-    { "rerr", &ring_params.err_max, 0, 6.0f, 0.0f, 20.0f, 0.5f, 2.0f, 1 },
-    { "rfar", &ring_params.far_row, 1, 60.0f, 45.0f, 90.0f, 1.0f, 5.0f, 0 },
-    { "rnring", &ring_params.notring_pct, 1, 75.0f, 0.0f, 100.0f, 5.0f, 10.0f, 0 },
-    { "rnrms", &ring_params.notring_ms, 1, 600.0f, 200.0f, 1500.0f, 50.0f, 200.0f, 0 },
-    /* v10：出环改成视觉判据 */
-    { "rexv", &ring_params.exit_vision, 1, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0 },
+    { "rentryn", &ring_params.entry_n, 1, 2.0f, 1.0f, 5.0f, 1.0f, 1.0f, 0 },
+    { "rtmin", &ring_params.turn_min_ms, 1, 200.0f, 150.0f, 250.0f, 10.0f, 50.0f, 0 },
     { "rexn", &ring_params.exit_n, 1, 4.0f, 3.0f, 10.0f, 1.0f, 2.0f, 0 },
-    { "rexms", &ring_params.exit_min_ms, 1, 500.0f, 200.0f, 2000.0f, 50.0f, 200.0f, 0 },
+    { "rexms", &ring_params.exit_min_ms, 1, 1100.0f, 200.0f, 2000.0f, 50.0f, 200.0f, 0 },
     { "rexrow", &ring_params.exit_row, 1, 45.0f, 20.0f, 70.0f, 1.0f, 5.0f, 0 },
-    /* v11：环内方向盘怎么来（1 = 纯视觉保持每次转角，0 = 老的开环兜底角） */
-    { "rloopm", &ring_params.loop_mode, 1, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0 },
+    { "rassist", &ring_params.assist, 0, 0.15f, 0, 0.25f, 0.01f, 0.05f, 2 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -95,7 +70,7 @@ static const param_desc_t s_desc[] = {
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      11u
+#define PS_VERSION      12u
 #define PS_MAX          64
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
@@ -294,7 +269,7 @@ int param_store_load(void)
             uint16 crc, tail;
         } old_record_t;
         const old_record_t *old = (const old_record_t *)PS_PAGE_ADDR;
-        if (old->count != PS_N - 28 || old->count > 24) return -3;
+        if (old->count != 23 || old->count > 24) return -3;
         if (old->tail != 0xA55Au) return -4;
         if (old->crc != ps_crc16((const uint8 *)old, offsetof(old_record_t, crc))) return -5;
         for (i = 0; i < old->count; ++i) ps_put(i, old->val[i]);
@@ -305,14 +280,8 @@ int param_store_load(void)
     }
     if (p->version < 3u || p->version > PS_VERSION) return -2;   /* 认不出的记录 */
     {
-        /* 每个版本比当前少几个参数：v3 少 20（v4 加 4、v5 加 rloopk、v6 加 rexitk、
-         * v7 加 rentryn/rapexms/rapexk、v8 加 rtmin/rdone、
-         * v9 加 rerr/rfar/rnring/rnrms、v10 加 rexv/rexn/rexms/rexrow、v11 加 rloopm），
-         * v4 少 16，v5 少 15，v6 少 14，v7 少 11，v8 少 9，v9 少 5，v10 少 1，v11 = 当前。
-         * 只读已有的前 count 个，缺的取编译默认值，
-         * 这样烧新固件不会把车上已经调好的参数冲掉。 */
-        static const int miss[12] = { 0, 0, 0, 20, 16, 15, 14, 11, 9, 5, 1, 0 };
-        int expect = PS_N - miss[p->version];
+        static const int sizes[] = {0,0,23,33,37,38,39,42,44,48,52,53};
+        int expect = p->version == PS_VERSION ? PS_N : sizes[p->version];
         if ((int)p->count != expect || p->count > PS_MAX) return -3;
     }
     if (p->tail != 0xA55Au)     return -4;
@@ -320,9 +289,13 @@ int param_store_load(void)
     crc = ps_crc16((const uint8 *)p, (uint32)offsetof(ps_record_t, crc));
     if (crc != p->crc)          return -5;   /* 坏了 */
 
-    for (i = 0; i < p->count; i++) ps_put(i, p->val[i]);
-    for (; i < PS_N; i++) ps_put(i, s_def[i]);
-
+    /* v3..11 share the first 23 keys. Removed slots must never shift gains. */
+    for (i = 0; i < PS_N; ++i) {
+        static const int legacy[] = {23,25,28,30,31,32,39,42,49,50,51,-1};
+        int src = i;
+        if (p->version < PS_VERSION && i >= 23) src = legacy[i - 23];
+        ps_put(i, src >= 0 && src < p->count ? p->val[src] : s_def[i]);
+    }
     s_dirty  = 0;
     s_loaded = 1;
     return 0;

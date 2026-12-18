@@ -33,6 +33,8 @@ control_params_t g_control_params = {
 
 void control_init(control_state_t *st)
 {
+    st->previous_phase = R_IDLE;
+    st->applied = st->transition_start = 0;
     st->err_f      = 0.0f;
     st->last_err   = 0.0f;
     st->deriv      = 0.0f;
@@ -64,6 +66,15 @@ control_output_t control_update(control_state_t *st,
     control_output_t out;
     if (dt <= 0.0f) dt = 0.005f;
 
+    if (in->phase != st->previous_phase) {
+        st->transition_start = st->applied;
+        st->previous_phase = in->phase;
+        if (in->phase == R_TURN_IN || in->phase == R_EXIT) {
+            st->err_f = st->last_err = in->valid ? in->cam_err : 0;
+            st->err_i = 0;
+        }
+    }
+
     /* 累计距离上一帧过了多久，给微分换算 px/s 用 */
     st->frame_dt += dt;
     if (st->frame_dt > 0.2f) st->frame_dt = 0.2f;   /* 掉帧太久，别让微分爆掉 */
@@ -77,7 +88,7 @@ control_output_t control_update(control_state_t *st,
         /* 丢线、无效帧、路段判不出来（LANE_UNKNOWN），都当成“这一帧看不见线”。
          * 注意 LANE_UNKNOWN 很关键：视觉在跟丢目标点时会把 cam_err 每帧乘 0.6
          * 往 0 衰减，如果照单全收，车就会在弯里自己回正 —— 直角弯冲出去就是这么来的。 */
-        int blind = in->lost || (!in->valid) || (in->lane_status == LANE_UNKNOWN);
+        int blind = in->lost || (!in->valid) || (in->lane_status == LANE_UNKNOWN && in->phase != R_LOOP && in->phase != R_TURN_IN);
 
         if (!blind) {
             /* 先限幅：一帧最多按 err_limit 像素算，避免偶尔看错就把方向打死 */
@@ -91,6 +102,7 @@ control_output_t control_update(control_state_t *st,
             float d = (st->err_f - st->last_err) / dtf;
             st->deriv    = clampf(d, -p->d_limit, p->d_limit);
             st->last_err = st->err_f;
+            int recovering = in->phase == R_LOOP && st->hold_cnt > 0;
             st->hold_cnt = 0;
 
             /* 死区只削 P 项，微分照旧用来阻尼（不然过零点会来回点头） */
@@ -99,6 +111,7 @@ control_output_t control_update(control_state_t *st,
             float u = p->steer_ki * st->err_i
                     + p->steer_kp * ep
                     + p->steer_kd * st->deriv;
+            if (recovering) u = 0.5f * (st->applied + u);
             st->steer_cmd = clampf(u, -p->steer_max, p->steer_max);
         } else {
             st->hold_cnt++;
@@ -108,6 +121,7 @@ control_output_t control_update(control_state_t *st,
              * lost_hold=0.97 → 0.6 秒后还剩一半，弯里能继续往里转；
              * 丢超过约 0.8 秒（40 帧）就认为真丢了，加快回正，避免原地转圈。 */
             float decay = p->lost_hold;
+            if (in->phase == R_LOOP && st->hold_cnt <= 2) decay = 1;
             if (st->hold_cnt > 40) decay = 0.85f;
             st->steer_cmd = clampf(st->steer_last * decay,
                                    -p->steer_max, p->steer_max);
@@ -121,7 +135,7 @@ control_output_t control_update(control_state_t *st,
     }
 
     /* ================= 第 2 步：积分（每 5ms 一拍，默认关） ================= */
-    if (in->valid && !in->lost) {
+    if (in->valid && !in->lost && in->phase != R_TURN_IN) {
         if (p->steer_ki > 1e-7f) {
             st->err_i += st->err_f * dt;
             /* 抗饱和：积分项单独也不能超过转向上限，否则回正会拖很久 */
@@ -136,7 +150,7 @@ control_output_t control_update(control_state_t *st,
 
     /* ================= 第 3 步：速度决策 ================= */
     float speed;
-    if (in->lost || (!in->valid) || (in->lane_status == LANE_UNKNOWN)) {
+    if (in->lost || !in->valid || in->lane_status == LANE_UNKNOWN) {
         speed = p->speed_short;     /* 看不见线：慢一点，给自己留反应时间 */
     } else {
         switch (in->lane_status) {
@@ -170,13 +184,15 @@ control_output_t control_update(control_state_t *st,
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
     float steer = st->steer_cmd;
-    /* 环岛打角为主，但保留 20% 的 PD 修正：
-     * 纯开环对车体左右不对称（电机/轮胎/重心）太敏感，左右环需要
-     * 的转角不一样时会直接冲出赛道；全交给 PD 又会被丢线抢走方向。 */
-    if (in->circle_bias != 0.0f) {
-        steer = clampf(0.8f * in->circle_bias + 0.2f * st->steer_cmd,
-                       -p->steer_max, p->steer_max);
+    if (in->phase == R_TURN_IN) {
+        float correction = in->valid ? clampf(steer, -ring_params.assist, ring_params.assist) : 0;
+        steer = clampf(in->circle_bias + correction, -p->steer_max, p->steer_max);
+        ring_log_assist(steer - clampf(in->circle_bias, -p->steer_max, p->steer_max));
+    } else if (in->phase == R_LOOP || in->phase == R_EXIT) {
+        steer = st->transition_start + in->blend * (steer - st->transition_start);
     }
+    st->applied = steer;
+    if (in->phase == R_LOOP) st->steer_last = steer;
     float d = steer * p->diff_gain;
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);
@@ -199,47 +215,24 @@ control_output_t control_update(control_state_t *st,
 
 void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f)
 {
+    in->phase = s->phase;
     in->circle_bias = in->ring_cap = 0;
-    /* 确认阶段就开始限速：打角是按 rspeed 附近的车速标定的，
-     * 等到 R_TURN_IN 才减速，高速冲进来同样的时序会多走一截。 */
+    in->blend = 1;
+    if (s->blocked && s->age < (uint32_t)ring_params.cool_ms)
+        in->ring_cap = ring_params.speed * 0.75f;
     if (s->phase < R_CONFIRM || s->phase > R_EXIT) return;
     in->ring_cap = ring_params.speed;
-    if (s->phase < R_TURN_IN) return;          /* 确认阶段只限速，不打角 */
-
-    /* 入环打角先给出去，再看这一帧有没有线：打角是定时开环的，
-     * 丢一两帧线不应该让它停掉，否则 PD 会抢方向。 */
-    if (s->phase == R_TURN_IN) in->circle_bias = s->side * ring_params.steer;
-
-    /* 出环这一段以前完全撒手，车头还带着绕环的趋势，等于直着冲出去。
-     * 现在给一脚方向修正，大小/方向都能在屏上用 rexitk 调。 */
-    if (s->phase == R_EXIT) in->circle_bias = s->side * ring_params.steer * ring_params.exit_k;
-
-    /* 环内贴的是内边线：优先用近处那一行，远端行在大转角时经常是空的 */
-    int x = s->side < 0 ? f->near_left : f->near_right;
-    if (x < 0) x = s->side < 0 ? f->left : f->right;
-
-    if (s->phase == R_LOOP) {
-        /* v7 顶点补角：环内前 apex_ms 毫秒额外补一脚同向方向。
-         * 六边形的第一个顶点来得早、线又正好断在那里，光靠 PD + 丢线兜底
-         * 经常晚半拍；apex_ms=0 时这段完全不生效（老行为）。 */
-        if (ring_params.apex_ms > 0 && s->loop_age < (uint32_t)ring_params.apex_ms)
-            in->circle_bias = s->side * ring_params.steer * ring_params.apex_k;
-
-        if (in->valid && f->tracked && x >= 0 && !f->straight) {
-            in->cam_err = (float)(x - 94 - s->side * ring_params.offset_px);
-        } else if (ring_params.loop_mode) {
-            /* v11 环内纯视觉：线断了**不给固定开环角**，而是把这一帧标成
-             * "看不见"，让 control_update 走它的丢线保持（保持上一次转角，
-             * 按 lost_hold 慢慢衰减）。这样环内是"连续 + 有反馈"的转弯，
-             * 而不是每断一次线就换成同一个固定角度（六边形顶点靠它过不去）。 */
-            in->valid = 0;
+    if (s->phase == R_EXIT) {
+        in->blend = clampf(s->age / (float)RING_EXIT_MS, 0, 1);
+    } else if (s->phase == R_TURN_IN || s->phase == R_LOOP) {
+        in->valid = in->valid && !in->lost && f->tracked && s->edge_ok;
+        if (s->phase == R_TURN_IN) {
+            in->circle_bias = s->side * ring_params.steer;
+            if (f->straight) in->valid = 0;
         } else {
-            /* 老办法：看不见内边线就给一脚固定开环角
-             * （六边形顶点压线时线一定会断，0.45 太小掰不过 60°，所以有 0.9） */
-            in->circle_bias = s->side * ring_params.steer * ring_params.loop_k;
+            in->blend = clampf(s->age / 100.0f, 0, 1);
+            if (s->loss > 2) in->ring_cap *= 0.75f;
         }
+        if (in->valid) in->cam_err = s->error;
     }
-
-    if (!in->valid || !f->tracked) return;     /* 环内贴内边线才必须线有效 */
-    in->lane_status = LANE_CIRCLE;
 }

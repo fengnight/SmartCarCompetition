@@ -59,6 +59,8 @@ typedef struct {
     float deriv;          /* 微分项（像素/秒），已限幅 */
     float err_i;          /* 误差积分累计（已经抗饱和处理） */
     float steer_cmd;      /* 本帧算出来的转向量，两帧之间保持 */
+    float applied, transition_start;
+    ring_phase_t previous_phase;
     float steer_last;     /* 上一拍转向量，丢线时用它保持 */
     float frame_dt;       /* 距离上一帧过了多久，用来把微分换算成 px/s */
     int   hold_cnt;       /* 连续丢了几帧（丢太久要放弃保持，不能一直原地转圈） */
@@ -72,6 +74,8 @@ typedef struct {
     int   valid;          /* 本帧误差能不能用：1 能用 / 0 不能用 */
     int   lost;           /* 是否持续丢线 */
     float ring_cap;
+    ring_phase_t phase;
+    float blend;
     float circle_bias; /* signed normalized steering */
     int   updated;        /* ★ 视觉是不是刚出了新的一帧（滤波/微分/丢线只在此时算） */
 } control_input_t;

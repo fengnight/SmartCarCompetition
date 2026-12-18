@@ -2,23 +2,9 @@
 #include <string.h>
 
 ring_params_t ring_params = {
-    .en = 1, .conf_ms = 100, .turn_ms = 400, .loop_ms = 1100,
-    .exit_ms = 300, .cool_ms = 800, .max_ms = 7000, .offset_px = 6,
-    .steer = 0.75f, .speed = 0.32f,
-    .loop_k = RING_LOOP_FALLBACK_K, .exit_k = RING_EXIT_K,
-    /* v7 默认值 = 老行为：单帧就能当候选、环内不额外补角。
-     * 先在屏幕上把数据看出来，再决定要不要动这两个。 */
-    .entry_n = 1, .apex_ms = 0, .apex_k = 0.0f,
-    /* v8：打角收手判据（默认即新行为，因为它治的正是实车那个 150ms 卡死） */
-    .turn_min_ms = RING_TURN_MIN_MS, .done_px = 45.0f,
-    /* v9：入口门可调（默认值 = 老行为，看 NM 行再决定放宽哪一位）+ 假环判定 */
-    .err_max = RING_ERR_MAX, .far_row = RING_FAR_ROW,
-    .notring_pct = 75, .notring_ms = 600,
-    /* v10：出环改成视觉判据（内边线远端消失 + 主线重新顶到远端） */
-    .exit_vision = 1, .exit_n = 4, .exit_min_ms = 1100, .exit_row = 45,
-    /* v11：环内纯视觉（线断了靠"保持上一次转角"，不再给固定开环角）
-     * v12：断线时再留一个 60% 的最低同向偏置，别让 hold 衰减到 0 被拉直 */
-    .loop_mode = 1, .blind_floor = 60,
+    .en = 1, .turn_ms = 450, .turn_min_ms = 200, .entry_n = 2,
+    .cool_ms = 800, .offset_px = 6, .steer = 0.75f, .speed = 0.32f,
+    .assist = 0.15f, .exit_n = 4, .exit_min_ms = 1100, .exit_row = 45
 };
 ring_frame_t ring_frame;
 volatile int ring_mode;
@@ -144,10 +130,15 @@ static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
     s->since = now;
     s->hits = 0;
     s->miss = 0;
-    s->seen = 0;
-    if (phase == R_LOOP) {          /* 进环内：假环判定的计数从头开始 */
-        s->loop_frames = 0;
-        s->loop_fb = 0;
+    s->age = 0;
+    s->loss = 0;
+    if (phase == R_LOOP) {
+        s->last_good = now;
+        s->loop_frames = s->loop_fb = 0;
+    }
+    if (phase == R_IDLE) {
+        s->error = 0;
+        s->edge_ok = 0;
     }
     ring_active = (phase != R_IDLE) ? 1 : 0;
     ring_mode = phase == R_LOOP ? s->side : 0;
@@ -168,14 +159,72 @@ static void abort_ring(ring_state_t *s, uint32_t now, ring_reason_t reason)
     }
 }
 
+/* Three 12-pixel bands at 4-pixel row spacing. Never count extrapolated rows. */
+void ring_sample(ring_frame_t *f, int distance, int left, int right)
+{
+    int band, i;
+    if (distance <= 0 || distance > 36) return;
+    band = (distance - 1) / 12;
+    if (band == 2) ++f->far_rows;
+    if (band < 2 && right >= 0 && left >= 0 &&
+        right - left >= 3 && right - left <= 25) ++f->width_ok;
+    for (i = 0; i < 2; ++i) {
+        ring_edge_t *e = &f->edge[i];
+        int x = i ? right : left;
+        if (x >= 0) {
+            e->sum[band] += x;
+            ++e->count[band];
+        }
+        if (band == 2) {
+            if (x < 0) ++e->open;
+            else if (f->far_rows == 1 || (e->last >= 0 &&
+                     x - e->last <= 8 && e->last - x <= 8)) ++e->continuous;
+            e->last = x;
+        }
+    }
+}
+
+static void measure_inner(ring_state_t *s, const ring_frame_t *f)
+{
+    const ring_edge_t *e = &f->edge[s->side > 0];
+    static const int weight[] = {5, 3, 2};
+    int i, total = 0, bands = 0;
+    float sum = 0;
+    for (i = 0; i < 3; ++i) {
+        if (!e->count[i]) continue;
+        sum += weight[i] * (float)e->sum[i] / e->count[i];
+        total += weight[i];
+        ++bands;
+    }
+    s->edge_ok = f->tracked && bands >= 2 && e->count[0] > 0;
+    s->error = s->edge_ok ? sum / total - 94 - s->side * ring_params.offset_px : 0;
+}
+
+static int exit_features(const ring_frame_t *f, int side)
+{
+    const ring_edge_t *inner = &f->edge[side > 0];
+    const ring_edge_t *outer = &f->edge[side < 0];
+    int mask = 0;
+    if (f->far_rows == 3 && inner->open >= 2) mask |= 1;
+    if (f->tracked && f->center_end_row <= ring_params.exit_row) mask |= 2;
+    if (outer->continuous == 3) mask |= 4;
+    if (f->width_ok >= 4) mask |= 8;
+    if (f->tracked == 2 && f->cam_err >= -16 && f->cam_err <= 16) mask |= 16;
+    return mask;
+}
+
+void ring_log_assist(float correction)
+{
+    int v = (int)((correction < 0 ? -correction : correction) * 1000 + 0.5f);
+    if (ev_on && v > ev.assist_milli) ev.assist_milli = (uint16_t)v;
+}
+
 void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring_frame_t *f)
 {
     const ring_params_t *p = &ring_params;
     uint32_t elapsed = now - s->since;
     int side = f->tracked ? f->evidence : 0;
-    /* 环内/出环判定用远端那一行：内边线在远端消失才算到出口。
-     * （v8 起打角相不再看"近处有没有边线"，只认 cam_err 有没有被甩过去） */
-    int far_edge = s->side < 0 ? f->left : f->right;
+    s->age = elapsed;
     if (!enabled || !p->en) {
         if (ev_on) {            /* 跑着跑着被停车：把这一条也记下来 */
             ev_tend = now;
@@ -187,7 +236,7 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         s->blocked = 0;
         return;
     }
-    if (s->phase != R_IDLE && now - s->started >= (uint32_t)p->max_ms) {
+    if (s->phase != R_IDLE && s->phase != R_COOLDOWN && now - s->started >= 7000u) {
         abort_ring(s, now, R_REASON_TOTAL_TIMEOUT);
         return;
     }
@@ -216,30 +265,9 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     /* 本趟见过的最长"连续过门"帧数：判断 rentryn 能设多大而不误伤真环岛 */
     if (fresh && f->gate_pass > (int)s->pass_max) s->pass_max = (uint8_t)f->gate_pass;
 
-    /* 环内第一个顶点的诊断：贴住内边线的帧 vs 走"丢线兜底"的帧。
-     * 顶点转不过去时，B（兜底帧数）会明显变大，EM（最大偏差）也会拉高。
-     * 这两个计数同时也是 v9 假环判定的输入（state 里的 loop_frames/loop_fb）。 */
-    if (fresh && s->phase == R_LOOP) {
-        int x = s->side < 0 ? f->near_left : f->near_right;
-        int on_line;
+    if (fresh && (s->phase == R_TURN_IN || s->phase == R_LOOP))
+        measure_inner(s, f);
 
-        if (x < 0) x = s->side < 0 ? f->left : f->right;
-        on_line = (f->tracked && x >= 0 && !f->straight);
-        if (s->loop_frames < 0xFFFFu) ++s->loop_frames;
-        if (!on_line) {
-            if (s->loop_fb < 0xFFFFu) ++s->loop_fb;
-            if (ev_on && ev.fallback < 0xFFFFu) ++ev.fallback;
-        } else if (ev_on) {
-            int e = x - 94 - s->side * ring_params.offset_px;
-            if (e < 0) e = -e;
-            if ((unsigned)e > ev.err_max) ev.err_max = (uint16_t)e;
-        }
-    }
-
-    /* ring_apply 的顶点补角要知道"环内待了多久" */
-    s->loop_age = (s->phase == R_LOOP) ? ms_clamp(now - s->since) : 0;
-
-    /* 只到确认就失败的检测：车停在原地不再出候选，也得落一条（否则屏幕上什么都看不到） */
     if (ev_on && !ev_live && s->phase == R_IDLE && (now - ev_tend) > RING_LOG_GAP_MS) {
         ev_close(ev_tend);
     }
@@ -263,12 +291,14 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         if (side == s->side) {
             s->miss = 0;
             ++s->hits;
-            if (elapsed >= (uint32_t)p->conf_ms) {
+            if (elapsed >= 100u) {
                 if (ev_on) {
+                    ev.reason = R_REASON_NONE;
                     ev_live  = 1;      /* 这次真的打角了，必须单独记一条 */
                     ev.t_conf = ms_clamp(now - ev_t0);
                 }
                 enter(s, R_TURN_IN, now);
+                measure_inner(s, f);
             }
         } else if (s->miss < 2) {
             /* 允许丢 1 帧再确认：入口处车头一晃、光斑一闪、阈值临界都会让
@@ -292,75 +322,54 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         break;
     case R_TURN_IN:
         if (fresh) {
-            if (f->tracked) s->seen = 1;   /* 这一相里到底有没有看见过线 */
-            /* v8：收手看"打角有没有把主线甩到另一侧"，不再看"近处有没有边线"。
-             * 老判据 (edge>=0 && !straight) 在环岛入口恒成立（near_left/right 本来
-             * 就是外线、straight 在入口也不成立），于是打角永远卡在最短时间 150ms，
-             * 车头只偏十几度就"收手"，然后被 PD 拉直开过去 —— 实车 277/278 帧
-             * 的 T=150 就是这么来的。
-             * 左环打左角时主线在画面里往右跑(cam_err 变正)，右环相反。 */
-            int done = 0;
-            if (f->tracked) {
-                done = (s->side < 0) ? (f->cam_err >  ring_params.done_px)
-                                     : (f->cam_err < -ring_params.done_px);
-            }
-            if (done) ++s->hits;
-            else s->hits = 0;
+            /* A line straight ahead can still be the original approach. */
+            const ring_edge_t *inner = &f->edge[s->side > 0];
+            int aligned = s->edge_ok && !f->straight && inner->count[0] >= 2 &&
+                          inner->count[1] >= 2 &&
+                          s->side * s->error >= -4 && s->side * s->error <= 55;
+            s->hits = aligned ? s->hits + 1 : 0;
         }
-        /* 连续 2 帧"已经转过去"且到了最短时间 → 提前进环；
-         * 否则最多打到 rturn —— 这时不能再靠"近处有边线"提前收手。 */
-        if (s->hits >= 2 && elapsed >= (uint32_t)p->turn_min_ms) {
+        if (fresh && s->hits >= 3 && elapsed >= (uint32_t)p->turn_min_ms)
             enter(s, R_LOOP, now);
-        } else if (elapsed >= (uint32_t)p->turn_ms) {
-            /* 到了上限：这一相里见过线也认，别因为末尾丢两帧就判失败
-             * （reason 7 撤销后 PD 立刻抢方向，车就来回甩）。 */
-            if (s->seen) enter(s, R_LOOP, now);
-            else abort_ring(s, now, R_REASON_NO_INNER_EDGE);
-        }
+        else if (elapsed >= (uint32_t)p->turn_ms)
+            abort_ring(s, now, R_REASON_NO_INNER_EDGE);
         break;
     case R_LOOP:
-        /* v9 假环判定：环内几乎一直在走"丢线兜底"（开环硬掰），说明根本
-         * 没进环 —— 实车 18s 那次误识别，环内 55 帧里 54 帧都在兜底。
-         * 真环岛会稳定看到内边线（那趟 49 帧里 23 帧兜底 ≈ 47%）。
-         * 只在进环内 notring_ms 之后才判，避免第一个顶点丢线被误杀。 */
-        if (p->notring_pct > 0 && s->loop_frames >= 8 &&
-            elapsed >= (uint32_t)p->notring_ms &&
-            (uint32_t)s->loop_fb * 100u >=
-                (uint32_t)p->notring_pct * (uint32_t)s->loop_frames) {
-            abort_ring(s, now, R_REASON_NOT_RING);
-            break;
-        }
-        if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
-            /* v10：视觉出环一直没认出来，不要硬撤 —— 记下原因（屏幕 RS9）、
-             * 照常走 EXIT/COOLDOWN 收场，别让 PD 在环中间突然接手。 */
-            s->reason = R_REASON_NO_EXIT;
-            s->last_reason = R_REASON_NO_EXIT;
-            if (ev_on) ev.reason = (uint8_t)R_REASON_NO_EXIT;
-            enter(s, R_EXIT, now);
-        } else if (fresh && elapsed >= (uint32_t)(p->exit_vision ? p->exit_min_ms : p->loop_ms)) {
-            int out;
-            if (p->exit_vision) {
-                /* v10 视觉出环：内边线在远端消失，**同时**主线重新顶到远端。
-                 * 老判据只看"内边线消失"，而六边形顶点压线时远端那一行本来就空，
-                 * 于是每次都变成"到了 rloop 就出环"（实车 X 恒等于 rloop+80）。
-                 * 环内中线是短的（center_end_row 大），出环后路重新打开才变小，
-                 * 所以"中线长 + 内边线没了"才是真的出去了。
-                 * straight 作为兜底，但只允许在过了老 floor(loop_ms) 之后用，
-                 * 免得刚进环内、路线偶尔被判成长直道时提前出环。 */
-                out = (f->tracked && far_edge < 0 && f->corner_row <= p->exit_row) ||
-                      (f->straight && elapsed >= (uint32_t)p->loop_ms);
-            } else {
-                /* 老的（v9 及以前）：到 loop_ms 之后等"内边线消失/直道"3 帧 */
-                out = (f->tracked && (far_edge < 0 || f->straight));
+        if (fresh) {
+            int mask = exit_features(f, s->side);
+            int candidate = elapsed >= (uint32_t)p->exit_min_ms &&
+                            (mask & 19) == 19 && (mask & 12);
+            s->hits = candidate ? s->hits + 1 : 0;
+            ++s->loop_frames;
+            if (!s->edge_ok) ++s->loop_fb;
+            if (s->edge_ok) {
+                s->last_good = now;
+                s->loss = 0;
+            } else ++s->loss;
+            if (ev_on) {
+                int error = (int)(s->error < 0 ? -s->error : s->error);
+                ev.frames = s->loop_frames;
+                ev.fallback = s->loop_fb;
+                if (error > ev.err_max) ev.err_max = (uint16_t)error;
+                if (s->loss > ev.longest) ev.longest = (uint16_t)s->loss;
+                ev.exit_mask = (uint8_t)mask;
+                if (s->hits > ev.exit_hits) ev.exit_hits = (uint8_t)s->hits;
             }
-            if (out) ++s->hits;
-            else s->hits = 0;
-            if (s->hits >= (p->exit_vision ? p->exit_n : 3))
+            if (s->hits >= p->exit_n) {
                 enter(s, R_EXIT, now);
+                break;
+            }
         }
+        if (now - s->last_good >= 400u && !s->hits)
+            abort_ring(s, now, R_REASON_NOT_RING);
+        else if (now - s->started >= 5500u)
+            abort_ring(s, now, R_REASON_NO_EXIT);
         break;
     case R_EXIT:
-        if (elapsed >= (uint32_t)p->exit_ms) enter(s, R_COOLDOWN, now);
+        if (elapsed >= RING_EXIT_MS && fresh && f->tracked)
+            enter(s, R_COOLDOWN, now);
+        else if (elapsed >= 600u)
+            abort_ring(s, now, R_REASON_NO_TRACK);
         break;
     case R_COOLDOWN:
         if (elapsed >= (uint32_t)p->cool_ms) {

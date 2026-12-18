@@ -1,9 +1,10 @@
 @echo off
 setlocal
 set "VCVARS=C:\visual studio\community\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" set "VCVARS=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VCVARS%" (
-    echo [ERROR] Visual Studio 2022 build tools not found.
-    echo Please install Visual Studio 2022 with Desktop development with C++
+    echo [ERROR] Visual Studio build tools not found.
+    echo Please install Visual Studio with Desktop development with C++
     exit /b 1
 )
 call "%VCVARS%" >nul

@@ -1,6 +1,5 @@
 #include "camera.h"
 #include "ring_vision.h"
-#include "corner.h"
 #include "ring_ctrl.h"
 
 /* 视觉算法是纯计算，优化等级对帧率影响很大。
@@ -410,17 +409,8 @@ void get_center_line(uint8_t start_y, uint8_t dy, uint8_t* go_left, uint8_t* go_
             , last_l, last_r
             , last_center + circle_search_intension//加入巡线引导
             , HALF_SEARCH_WIDTH + fast_abs(circle_search_intension) * 2);
-        /* Record actual detections before center-line extrapolation. */
-        if (start_y - i <= TRACK_FAR_1) {
-            /* 近处那一行单独记一份：入环打角时远端经常是空的，
-             * 入环完成判定和环内贴线都用近处这条。 */
-            if (ring_frame.near_left < 0 && l_edge_x[i] >= 0)
-                ring_frame.near_left = l_edge_x[i];
-            if (ring_frame.near_right < 0 && r_edge_x[i] >= 0)
-                ring_frame.near_right = r_edge_x[i];
-            ring_frame.left = l_edge_x[i];
-            ring_frame.right = r_edge_x[i];
-        }
+        /* Only measure real edges, before extrapolation. */
+        ring_sample(&ring_frame, start_y - i, l_edge_x[i], r_edge_x[i]);
         if (l_edge_x[i] != -1 && r_edge_x[i] != -1)
         {
             tmp = (l_edge_x[i] + r_edge_x[i]) >> 1;//中点
@@ -1404,8 +1394,6 @@ void image_process()
 
     int mode = ring_mode;
     ring_frame = (ring_frame_t){0};
-    ring_frame.left = ring_frame.right = -1;
-    ring_frame.near_left = ring_frame.near_right = -1;
     if (mode) {
         left_search = mode < 0;
         right_search = mode > 0;
@@ -1525,7 +1513,7 @@ void image_process()
     //丢线处理
     (void)check_lost_lane(tracked_point);
     ring_frame.tracked = tracked_point;
-    ring_frame.corner_row = center_end_row;
+    ring_frame.center_end_row = center_end_row;
     /* v7：日志回看用。cam_err 用来判断"第一个顶点时车被甩出去多远"，
      * lane 用来判断"误触发的那一刻车在什么路段"。 */
     ring_frame.cam_err = m7_0_data.cam_err;
@@ -1537,7 +1525,7 @@ void image_process()
         static int s_hold = 0;
         static int s_side = 0;
         /* v7：连续"8 道门全过"的帧数。别的道上误触发环岛几乎都是单帧毛刺，
-         * 要求连续 rentryn 帧（屏幕参数，默认 1 = 老行为）就能滤掉。 */
+         * 要求连续 rentryn 帧（屏幕参数，默认 2）就能滤掉。 */
         static int s_pass = 0;
         static int s_pass_side = 0;
         int need_n = ring_params.entry_n < 1 ? 1 : ring_params.entry_n;
@@ -1551,8 +1539,8 @@ void image_process()
             if (crossing) dbg |= R_GATE_CROSS;
             if (center_x_cnt < 3) dbg |= R_GATE_FEW;
             if (m7_0_data.lane_status == LANE_Z_CURVE) dbg |= R_GATE_ZCURVE;
-            if (center_end_row >= ring_params.far_row) dbg |= R_GATE_FAR;
-            if (fabsf(avr_err) >= ring_params.err_max) dbg |= R_GATE_ERR;
+            if (center_end_row >= RING_FAR_ROW) dbg |= R_GATE_FAR;
+            if (fabsf(avr_err) >= RING_ERR_MAX) dbg |= R_GATE_ERR;
 
             if (!dbg) {
                 CircleType_t type = circle_process(last_start_x);
@@ -1607,9 +1595,6 @@ void image_process()
          * 否则屏幕上的 G 永远是 1111…，读不出东西。 */
         ring_frame.dbg = (ring_active || s_hold > 0 || dbg == 0) ? dbg : 0;
     }
-    if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)
-        ring_frame.corner = corner_detect(center_x, turn_y, start_y, center_end_row,
-            l_center_len, r_center_len, turn_left_end_col, turn_right_end_col);
     ring_frame.straight = tracked_point == 2 && center_end_row < 45 &&
         m7_0_data.lane_status == LANE_LONG_STRAIGHT && fabsf(m7_0_data.cam_err) <= 10;
     /* Keep exit evidence frame-local. Stabilize only the ordinary lane classification. */

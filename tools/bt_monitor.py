@@ -2559,14 +2559,6 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             set_text(chips["环岛"], "未启用（老遥测）")
             chips["环岛"].config(fg=MUTED)
 
-        corner = t.get("rsv", 0)
-        if corner & 3:
-            set_text(chips["直角弯"], "%s %s" % ("左" if corner & 4 else "右",
-                                               ("接近", "转向", "已过")[(corner & 3) - 1]))
-            chips["直角弯"].config(fg=AMBER)
-        else:
-            set_text(chips["直角弯"], "空闲")
-            chips["直角弯"].config(fg=MUTED)
 
         # 工具按钮上直接写出车端当前状态，不用去猜
         fresh_img = (now - ui["last_img_t"]) < 2.5 and st.images > 0
@@ -2618,7 +2610,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             ("h", "面板说明\n"),
             ("", "实时数值：err（横向误差 px，正=偏右）、steer（转向量）、speed（速度指令）、fps（画面帧率）。\n"
                  "电机输出：占空比（名义转速）+ 前进/反转/停 + 差速混控后的目标轮速。\n"
-                 "状态：模式（含遥控）、摄像头、帧龄（涨=主循环被卡）、视觉耗时、环岛相位/识别、直角弯。\n"
+                 "状态：模式（含遥控）、摄像头、帧龄（涨=主循环被卡）、视觉耗时、环岛相位/识别。\n"
                  "环岛：画面右上角徽标。遥控时环岛控制不跑，但视觉候选照常显示：\n"
                  "      同一侧持续 300ms →「识别到」，只闪一帧 →「检测中」，闭环时才显示入环/环内。\n"),
             ("h", "卡住 / 黑屏怎么办\n"),
@@ -3094,7 +3086,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
     chips = {}
     sgrid = tk.Frame(stat_body, bg=CARD)
     sgrid.pack(fill="x")
-    for i, key in enumerate(("路段", "模式", "摄像头", "帧龄", "环岛", "直角弯")):
+    for i, key in enumerate(("路段", "模式", "摄像头", "帧龄", "环岛")):
         r, c = divmod(i, 3)
         cell = tk.Frame(sgrid, bg=CARD)
         cell.grid(row=r, column=c, sticky="w", padx=(0, z(20)), pady=z(4))

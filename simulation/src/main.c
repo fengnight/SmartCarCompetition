@@ -35,8 +35,6 @@ static double now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC; }
 
 #include "camera.h"
 #include "control.h"
-#include "../../firmware/E04_pwm_demo/code/corner.h"
-static corner_state_t replay_corner;
 static ring_state_t replay_ring;
 #include "car_model.h"
 #include "track.h"
@@ -139,7 +137,7 @@ static void run_track(const char *csv_path, float seconds)
         }
 
         /* ---- 控制 每 5ms 一次 ---- */
-        control_input_t in;
+        control_input_t in = {0};
         in.cam_err = cam_err;
         in.lane_status = lane;
         in.valid = valid;
@@ -188,7 +186,7 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
     FILE *csv = NULL;
     if (csv_path && csv_path[0]) {
         csv = fopen(csv_path, "w");
-        if (csv) fprintf(csv, "frame,cam_err,cam_err1,cam_err2,tracked,lost,lane,lane_name,steer,speed,time_ms,corner_angle_rad,corner_phase\n");
+        if (csv) fprintf(csv, "frame,cam_err,cam_err1,cam_err2,tracked,lost,lane,lane_name,steer,speed,time_ms,ring_error,ring_phase\n");
     }
 
     control_state_t cst;
@@ -217,15 +215,16 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
         if (lane >= 0 && lane < 16) lane_cnt[lane]++;
         if (m7_0_data.lost_lane_flag) lost_cnt++;
 
-        control_input_t in;
+        control_input_t in = {0};
         in.cam_err = m7_0_data.cam_err;
         in.lane_status = lane;
         in.valid = !m7_0_data.lost_lane_flag;
         in.lost = m7_0_data.lost_lane_flag != 0;
+        if (in.lost) ring_frame.tracked = 0;
+        if (!ring_frame.tracked) in.valid = 0;
         ring_tick(&replay_ring, (uint32_t)i * 20u, 1, 1, &ring_frame);
         ring_apply(&in, &replay_ring, &ring_frame);
         in.updated = 1;
-        corner_tick(&replay_corner, (uint32_t)i * 20u, replay_ring.phase == R_IDLE, &ring_frame, &in);               /* 一帧一算 */
         control_output_t out = control_update(&cst, &cp, &in, 0.02f);
 
         printf("%5d %8.2f %6.2f %6.2f %7d %4d %-14s %6.3f %6.3f %8.3f\n",
@@ -237,7 +236,7 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
             fprintf(csv, "%d,%.2f,%.2f,%.2f,%d,%d,%d,%s,%.4f,%.4f,%.3f,%.4f,%d\n",
                     i, m7_0_data.cam_err, m7_0_data.cam_err1, m7_0_data.cam_err2,
                     tracked_point, m7_0_data.lost_lane_flag, lane, lane_name(lane),
-                    out.steer, out.speed, ms, ring_frame.corner, (int)replay_corner.phase);
+                    out.steer, out.speed, ms, replay_ring.error, (int)replay_ring.phase);
         }
 
         sum_abs += fabs(m7_0_data.cam_err);

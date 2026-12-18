@@ -85,13 +85,15 @@ void dbg_ring_dump(void)
             gs[i] = (e->gates & (1u << (7 - i))) ? '1' : '0';
         gs[8] = '\0';
         printf("@RING EV n=%d side=%d ph=%u rs=%u c=%u g=%u[%s] h=%u"
-               " e=%u d=%u t=%u x=%u y=%u tt=%u p=%u ls=%u ts=%u b=%u em=%u\r\n",
+               " e=%u d=%u t=%u x=%u y=%u tt=%u p=%u ls=%u ts=%u b=%u em=%u nf=%u gap=%u assist=%u xm=%u xn=%u\r\n",
                n + 1, (int)e->side, (unsigned)e->max_phase, (unsigned)e->reason,
                (unsigned)e->conf_fail, (unsigned)e->gates, gs, (unsigned)e->hits,
                (unsigned)e->ev_frames, (unsigned)e->t_conf, (unsigned)e->t_turn,
                (unsigned)e->t_loop, (unsigned)e->t_exit, (unsigned)e->t_total,
                (unsigned)e->pass_max, (unsigned)e->lane, (unsigned)e->t_start,
-               (unsigned)e->fallback, (unsigned)e->err_max);
+               (unsigned)e->fallback, (unsigned)e->err_max,
+               (unsigned)e->frames, (unsigned)e->longest, (unsigned)e->assist_milli,
+               (unsigned)e->exit_mask, (unsigned)e->exit_hits);
     }
     printf("@RING END\r\n");
 }
