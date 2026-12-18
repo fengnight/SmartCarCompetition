@@ -76,6 +76,11 @@ static const param_desc_t s_desc[] = {
     { "rfar", &ring_params.far_row, 1, 60.0f, 45.0f, 90.0f, 1.0f, 5.0f, 0 },
     { "rnring", &ring_params.notring_pct, 1, 75.0f, 0.0f, 100.0f, 5.0f, 10.0f, 0 },
     { "rnrms", &ring_params.notring_ms, 1, 600.0f, 200.0f, 1500.0f, 50.0f, 200.0f, 0 },
+    /* v10：出环改成视觉判据 */
+    { "rexv", &ring_params.exit_vision, 1, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0 },
+    { "rexn", &ring_params.exit_n, 1, 4.0f, 3.0f, 10.0f, 1.0f, 2.0f, 0 },
+    { "rexms", &ring_params.exit_min_ms, 1, 500.0f, 200.0f, 2000.0f, 50.0f, 200.0f, 0 },
+    { "rexrow", &ring_params.exit_row, 1, 45.0f, 20.0f, 70.0f, 1.0f, 5.0f, 0 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -88,7 +93,7 @@ static const param_desc_t s_desc[] = {
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      9u
+#define PS_VERSION      10u
 #define PS_MAX          64
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
@@ -287,7 +292,7 @@ int param_store_load(void)
             uint16 crc, tail;
         } old_record_t;
         const old_record_t *old = (const old_record_t *)PS_PAGE_ADDR;
-        if (old->count != PS_N - 23 || old->count > 24) return -3;
+        if (old->count != PS_N - 27 || old->count > 24) return -3;
         if (old->tail != 0xA55Au) return -4;
         if (old->crc != ps_crc16((const uint8 *)old, offsetof(old_record_t, crc))) return -5;
         for (i = 0; i < old->count; ++i) ps_put(i, old->val[i]);
@@ -298,12 +303,13 @@ int param_store_load(void)
     }
     if (p->version < 3u || p->version > PS_VERSION) return -2;   /* 认不出的记录 */
     {
-        /* 每个版本比当前少几个参数：v3 少 15（v4 加 4、v5 加 rloopk、v6 加 rexitk、
-         * v7 加 rentryn/rapexms/rapexk、v8 加 rtmin/rdone、v9 加 rerr/rfar/rnring/rnrms），
-         * v4 少 11，v5 少 10，v6 少 9，v7 少 6，v8 少 4，v9 = 当前。
+        /* 每个版本比当前少几个参数：v3 少 19（v4 加 4、v5 加 rloopk、v6 加 rexitk、
+         * v7 加 rentryn/rapexms/rapexk、v8 加 rtmin/rdone、
+         * v9 加 rerr/rfar/rnring/rnrms、v10 加 rexv/rexn/rexms/rexrow），
+         * v4 少 15，v5 少 14，v6 少 13，v7 少 10，v8 少 8，v9 少 4，v10 = 当前。
          * 只读已有的前 count 个，缺的取编译默认值，
          * 这样烧新固件不会把车上已经调好的参数冲掉。 */
-        static const int miss[10] = { 0, 0, 0, 15, 11, 10, 9, 6, 4, 0 };
+        static const int miss[11] = { 0, 0, 0, 19, 15, 14, 13, 10, 8, 4, 0 };
         int expect = PS_N - miss[p->version];
         if ((int)p->count != expect || p->count > PS_MAX) return -3;
     }

@@ -268,11 +268,14 @@ int main(void)
     }
 
     /* v9：假环判定 —— 进了环内却几乎一直看不到内边线（全程开环兜底），
-     * 说明根本没进环，必须尽早撤销，而不是傻跑完 6 个相位。 */
+     * 说明根本没进环，必须尽早撤销，而不是傻跑完 6 个相位。
+     * 注意 corner_row 要给"短线"（大数）：真出环时主线会顶到远端（小），
+     * v10 的视觉出环判据就是靠这个区分的。 */
     {
         ring_state_t s8={0};
         ring_frame_t f8={.evidence=-1,.tracked=2,.left=70,.right=118,
-                         .near_left=70,.near_right=118,.cam_err=60.0f};
+                         .near_left=70,.near_right=118,.cam_err=60.0f,
+                         .corner_row=70};
         int t8;
         ring_tick(&s8,0,1,1,&f8);
         ring_tick(&s8,100,1,1,&f8);
@@ -286,6 +289,40 @@ int main(void)
             ring_tick(&s8,(uint32_t)t8,1,1,&f8);
         assert(s8.faults==1 && s8.reason==R_REASON_NOT_RING && s8.blocked);
         assert(s8.loop_fb > 0 && s8.loop_fb >= s8.loop_frames);
+    }
+
+    /* v10：出环判据必须是视觉的 —— 顶点丢内边线时不许出环（主线还短），
+     * 只有"内边线没了 + 主线重新顶到远端"连续 rexn 帧才算真的出去了。 */
+    {
+        ring_state_t s9={0};
+        ring_frame_t f9={.evidence=-1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118,.cam_err=60.0f};
+        int t9, i;
+        int save_np = ring_params.notring_pct;
+        ring_params.exit_vision = 1;
+        ring_params.exit_n = 4;
+        ring_params.exit_min_ms = 500;
+        ring_params.exit_row = 45;
+        ring_params.notring_pct = 0;          /* 先关掉假环判定，单独看出环 */
+        ring_tick(&s9,0,1,1,&f9);
+        ring_tick(&s9,100,1,1,&f9);
+        assert(s9.phase==R_TURN_IN);
+        for (t9=120; t9<900 && s9.phase==R_TURN_IN; t9+=20)
+            ring_tick(&s9,(uint32_t)t9,1,1,&f9);
+        assert(s9.phase==R_LOOP);
+        /* ① 顶点型丢线：远端内边线没了，但主线短(corner_row 大) → 不许出环。
+         *    走 30 帧(≈600ms)：已过 exit_min_ms(500) 但还不到老 floor(loop_ms=1100) */
+        f9.left = -1;
+        f9.corner_row = 70;
+        for (i=0; i<30; ++i, t9+=20) ring_tick(&s9,(uint32_t)t9,1,1,&f9);
+        assert(s9.phase==R_LOOP);
+        /* ② 出口型：主线重新顶到远端 → 连续 4 帧就出环，与 loop_ms 无关 */
+        f9.corner_row = 30;
+        for (i=0; i<10 && s9.phase==R_LOOP; ++i, t9+=20)
+            ring_tick(&s9,(uint32_t)t9,1,1,&f9);
+        assert(s9.phase==R_EXIT);
+        assert(s9.loop_seen < (uint16_t)ring_params.loop_ms);   /* 比老 floor 更早 */
+        ring_params.notring_pct = save_np;
     }
 
     /* v9：入口"近似命中"统计（给"某个环岛连候选都没有"用） */

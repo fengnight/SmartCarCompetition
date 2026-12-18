@@ -14,6 +14,8 @@ ring_params_t ring_params = {
     /* v9：入口门可调（默认值 = 老行为，看 NM 行再决定放宽哪一位）+ 假环判定 */
     .err_max = RING_ERR_MAX, .far_row = RING_FAR_ROW,
     .notring_pct = 75, .notring_ms = 600,
+    /* v10：出环改成视觉判据（内边线远端消失 + 主线重新顶到远端） */
+    .exit_vision = 1, .exit_n = 4, .exit_min_ms = 500, .exit_row = 45,
 };
 ring_frame_t ring_frame;
 volatile int ring_mode;
@@ -326,11 +328,32 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             break;
         }
         if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
-            abort_ring(s, now, R_REASON_NO_EXIT);
-        } else if (fresh && elapsed >= (uint32_t)p->loop_ms) {
-            if (f->tracked && (far_edge < 0 || f->straight)) ++s->hits;
+            /* v10：视觉出环一直没认出来，不要硬撤 —— 记下原因（屏幕 RS9）、
+             * 照常走 EXIT/COOLDOWN 收场，别让 PD 在环中间突然接手。 */
+            s->reason = R_REASON_NO_EXIT;
+            s->last_reason = R_REASON_NO_EXIT;
+            if (ev_on) ev.reason = (uint8_t)R_REASON_NO_EXIT;
+            enter(s, R_EXIT, now);
+        } else if (fresh && elapsed >= (uint32_t)(p->exit_vision ? p->exit_min_ms : p->loop_ms)) {
+            int out;
+            if (p->exit_vision) {
+                /* v10 视觉出环：内边线在远端消失，**同时**主线重新顶到远端。
+                 * 老判据只看"内边线消失"，而六边形顶点压线时远端那一行本来就空，
+                 * 于是每次都变成"到了 rloop 就出环"（实车 X 恒等于 rloop+80）。
+                 * 环内中线是短的（center_end_row 大），出环后路重新打开才变小，
+                 * 所以"中线长 + 内边线没了"才是真的出去了。
+                 * straight 作为兜底，但只允许在过了老 floor(loop_ms) 之后用，
+                 * 免得刚进环内、路线偶尔被判成长直道时提前出环。 */
+                out = (f->tracked && far_edge < 0 && f->corner_row <= p->exit_row) ||
+                      (f->straight && elapsed >= (uint32_t)p->loop_ms);
+            } else {
+                /* 老的（v9 及以前）：到 loop_ms 之后等"内边线消失/直道"3 帧 */
+                out = (f->tracked && (far_edge < 0 || f->straight));
+            }
+            if (out) ++s->hits;
             else s->hits = 0;
-            if (s->hits >= 3) enter(s, R_EXIT, now);
+            if (s->hits >= (p->exit_vision ? p->exit_n : 3))
+                enter(s, R_EXIT, now);
         }
         break;
     case R_EXIT:

@@ -51,6 +51,19 @@ typedef struct {
      * 0 = 关掉这条判定。 */
     int   notring_pct;
     int   notring_ms;
+
+    /* ---- v10：出环判定改成视觉（不再靠"到 loop_ms 就出环"）----
+     * 视觉条件：内边线在远端消失 **且** 主线重新顶到远端（环内中线是短的，
+     * 出环后路重新打开）；顶点丢线时中线也短，所以顶点不会误判。
+     *   exit_vision: 1 = 视觉判据（推荐）  0 = 老的时间/远端消失判据
+     *   exit_n     : 上面条件要连续满足几帧
+     *   exit_min_ms: 进环内之后多久才允许用视觉判据（防刚进环就误判）
+     *   exit_row   : "主线重新顶到远端"的行号门槛（center_end_row <= 它）
+     */
+    int   exit_vision;
+    int   exit_n;
+    int   exit_min_ms;
+    int   exit_row;
 } ring_params_t;
 typedef struct {
     int evidence, tracked, left, right, straight;

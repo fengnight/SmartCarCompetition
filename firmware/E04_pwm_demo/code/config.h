@@ -140,4 +140,13 @@
 #define UI_REFRESH_MS       200     /* 状态行刷新周期(ms)，越小越流畅也越占CPU */
 #define UI_START_DELAY_MS   1000    /* 按启动后倒计时多久才真正给电(ms) */
 
+/* ---------------- 屏幕调参：长按连发 ----------------
+ * 一直按着 L/R/A/B：先等 UI_REPEAT_DELAY_MS 确认是"长按"，之后每
+ * UI_REPEAT_MS 自动走一步，而且越按步长越大（1× → 2× → 4× → 8×）。
+ * 目的：rloop(600~2500)、rmax 这种参数不用再点上百下。
+ * 快速点一下不受影响（等不到 delay 就松手 → 还是原来的一步）。
+ */
+#define UI_REPEAT_DELAY_MS  400
+#define UI_REPEAT_MS        70
+
 #endif /* CONFIG_H */

@@ -146,6 +146,48 @@ static void ui_adjust(float d)
            p->name, (int)p->dot, (double)param_store_value(s_sel));
 }
 
+/* ---------------- 长按连发（调参用） ----------------
+ * 按键库是"松手触发"，点一下给一次事件；可 rloop 这种 600~2500 的参数
+ * 一下一下点太累。所以另外用 key_SN74_scan() 直接看"现在按着哪个键"：
+ *   按着 L/R/A/B 超过 UI_REPEAT_DELAY_MS → 开始自动重复，间隔 UI_REPEAT_MS，
+ *   而且越按越快：步长 1×（前 3 次）→ 2× → 4× → 8×。
+ *   快速点一下（没到 delay 就松手）还是原来的一步，手感不变。
+ * 松手时按键库还会补一个事件，用 s_rep_suppress 吃掉，避免多走一步。 */
+static uint8_t  s_rep_key;      /* 正在连发的键（0 = 没有） */
+static uint32_t s_rep_next;     /* 下一次重复的时刻 */
+static int      s_rep_cnt;      /* 已经重复过几次（用来放大步长） */
+static uint8_t  s_rep_suppress; /* 这次连发结束后要吃掉"松手"事件 */
+
+static void ui_repeat_tick(uint32_t now)
+{
+    uint8_t k = (uint8_t)key_SN74_scan();
+    const param_desc_t *p;
+    float step, mult, d;
+
+    if (k != KEY_L && k != KEY_R && k != KEY_A && k != KEY_B) {
+        s_rep_key = 0;
+        return;
+    }
+    if (k != s_rep_key) {                 /* 刚按下：先等一小会，别抢单次点击 */
+        s_rep_key  = k;
+        s_rep_next = now + UI_REPEAT_DELAY_MS;
+        s_rep_cnt  = 0;
+        return;
+    }
+    if ((int32_t)(now - s_rep_next) < 0) return;
+    s_rep_next = now + UI_REPEAT_MS;
+
+    p = param_store_at(s_sel);
+    if (!p) return;
+    step = (k == KEY_A || k == KEY_B) ? p->step_hi : p->step_lo;
+    ++s_rep_cnt;
+    mult = (s_rep_cnt >= 12) ? 8.0f : (s_rep_cnt >= 8) ? 4.0f :
+           (s_rep_cnt >= 4)  ? 2.0f : 1.0f;
+    d = step * mult;
+    ui_adjust((k == KEY_L || k == KEY_A) ? -d : d);
+    s_rep_suppress = k;                   /* 松手那次别再调整一遍 */
+}
+
 static void ui_stop(void)
 {
     s_start_at = 0;
@@ -174,9 +216,14 @@ static void ui_key(uint8_t k)
         return;
     }
 
+    /* 长按连发已经把这步调过了：把按键库"松手"那次事件吃掉，别多走一步 */
+    if (s_layer == UI_L_MAIN && s_rep_suppress && s_rep_suppress == k) {
+        s_rep_suppress = 0;
+        return;
+    }
+
     /* ---------- 环岛层：L 退回，U/D（或 R）翻页 ---------- */
-    if (s_layer == UI_L_RING) {
-        int pages = ring_log_n + 1;
+    if (s_layer == UI_L_RING) {        int pages = ring_log_n + 1;
         if (pages < 1) pages = 1;
         switch (k) {
         case KEY_L: s_layer = UI_L_MAIN; break;
@@ -397,6 +444,9 @@ void ui_task(void)
     if (k) ui_key(k);
 
     now = app_get_ms();
+
+    /* 主层、光标不在环岛入口行时：允许长按连发调参 */
+    if (s_layer == UI_L_MAIN && !s_menu) ui_repeat_tick(now);
 
     ui_ring_track();               /* 每张新图统计一次环岛候选/门位 */
 
