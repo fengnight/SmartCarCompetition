@@ -955,6 +955,31 @@ show(0); step();
 """
 
 
+class RingDump:
+    """车端停车时回传的环岛诊断文本块（固件 dbg_ring_dump 打的 @RING … 行）。
+
+    用法：每收到一行文本就 feed()；收满一块（见到 @RING END）返回整块列表，
+    其余情况返回 None。没收过 @RING BEGIN 的零散行直接忽略，避免写出半个文件。
+    """
+
+    def __init__(self):
+        self.lines = []
+
+    def feed(self, line):
+        body = line[5:].strip() if line.startswith("@RING") else line.strip()
+        if body.startswith("BEGIN"):
+            self.lines = [line]
+            return None
+        if not self.lines:              # 没等到 BEGIN：丢掉
+            return None
+        self.lines.append(line)
+        if body.startswith("END"):
+            out = self.lines
+            self.lines = []
+            return out
+        return None
+
+
 class Recorder:
     """行车记录仪：一次运行一个文件夹，存 画面帧 + 数值 + 事件 + 回放网页"""
 
@@ -990,6 +1015,7 @@ class Recorder:
         self.dur = 0.0
         self.params = []
         self.stop_reason = ""
+        self.ring_lines = []            # 停车时车端回传的环岛诊断（@RING …）
         self.telem_path = os.path.join(self.dir, "telemetry.csv")
         # 文件一直开着：以前每帧开关一次文件，Windows 上 10 次/秒的 open/close 很拖速度
         self._fh = open(self.telem_path, "w", newline="", encoding="utf-8")
@@ -1053,6 +1079,44 @@ class Recorder:
         self.ev("发车参数存档 %d 项 -> params_start.csv" % len(self.params))
         return path
 
+    def set_ring_dump(self, lines):
+        """停车时车端回传的环岛诊断：写 records/<...>/ring_diag.txt。
+
+        内容 = 一小段字段说明 + 车端原文（@RING …），不改写、不丢行，
+        以后固件加字段也不用改上位机。
+        """
+        self.ring_lines = list(lines or [])
+        return self._write_ring_file()
+
+    RING_HELP = (
+        "# VisionTrack 环岛诊断（停车时由车端串口回传，原样保存）\n"
+        "# NM : 入口近似命中 —— total 帧数，b0~b7 是各道门当“凶手”的次数\n"
+        "# ST : 状态机 —— reason 最近失败原因 / conf_fail 确认失败 / pmax 最大连续过门帧数\n"
+        "#      turn,loop 上一次打角、环内实际时长 / lf,lfb 上次环内帧数、其中看不见线的帧数\n"
+        "# EV : 每次检测一条（新的在后）\n"
+        "#      side 方向 / ph 最高相位 / rs 结束原因 / g 门位 / h 命中 / e 候选帧 / d 确认ms\n"
+        "#      t 打角ms / x 环内ms / y 出环ms / tt 总ms / p 连续过门 / ls 路段 / ts 起跑ms\n"
+        "#      b 环内盲帧 / em 环内最大偏差px\n"
+        "# 门位 bit0 功能关 bit1 十字 bit2 中线点少 bit3 Z弯 bit4 中线没到远端\n"
+        "#      bit5 车没摆正 bit6 没看出弧 bit7 主线没延续（1 = 这道门没过）\n"
+        "# 相位 0待机 1确认 2打角 3环内 4出环 5冷却；原因 1关 2没跑 3没跟到线 4方向冲突\n"
+        "#      5证据中断 6断帧 7没接上内边线 8总超时 9没出环 10假环\n"
+    )
+
+    def _write_ring_file(self):
+        if not self.ring_lines:
+            return None
+        path = os.path.join(self.dir, "ring_diag.txt")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.RING_HELP)
+                f.write("\n")
+                f.write("\n".join(self.ring_lines) + "\n")
+            return path
+        except OSError as e:
+            self.ev("环岛诊断写入失败: %r" % (e,))
+            return None
+
     def finish(self):
         self.t_end = time.time()
         self.dur = max(0.0, self.t_end - self.t0)
@@ -1066,6 +1130,7 @@ class Recorder:
                 pass
             with open(os.path.join(self.dir, "events.log"), "w", encoding="utf-8") as f:
                 f.write("\n".join(self.events) + "\n")
+            self._write_ring_file()          # 万一 @RING 块比 @EVT STOP 晚到，这里补写一次
             html = PLAYBACK_HTML.replace("__DATA__", json.dumps(self.rows, ensure_ascii=False))
             with open(os.path.join(self.dir, "playback.html"), "w", encoding="utf-8") as f:
                 f.write(html)
@@ -1077,6 +1142,7 @@ class Recorder:
                            "seconds": round(self.dur, 1),
                            "frames": self.n,
                            "stop_reason": self.stop_reason,
+                           "ring_diag": bool(self.ring_lines),
                            "params_ok": bool(self.params),
                            "params_count": len(self.params),
                            "params": {it["name"]: it["val"] for it in self.params}},
@@ -1318,6 +1384,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         "img_ms": [], "errors": [],
     }
     pm = ui["params"]
+    ring_dump = RingDump()          # 停车回传的 @RING 文本块收集器
 
     root.report_callback_exception = lambda *a: (
         ui["errors"].append(repr(a[1])), _log("Tk 回调异常: %r" % (a[1],)))
@@ -1932,6 +1999,25 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 set_tip("停车：%s —— 录制已结束并保存" % names.get(reason, reason), "info")
             else:
                 set_tip("停车：%s" % names.get(reason, reason), "info")
+
+    def on_ring_line(line):
+        """车端停车时回传的环岛诊断：@RING BEGIN / @RING NM / @RING ST / @RING EV / @RING END。
+
+        一整个块收齐后原样写进当前录像文件夹的 ring_diag.txt。
+        车端在发 @EVT STOP 之前先发这一段，所以录音还在进行，文件夹一定存在。
+        """
+        lines = ring_dump.feed(line)
+        if not lines:
+            return
+        rec = ui["rec"]
+        if rec is not None:
+            path = rec.set_ring_dump(lines)
+            if path:
+                rec.ev("环岛诊断 %d 行 -> %s" % (len(lines), os.path.basename(path)))
+                set_tip("环岛诊断已写入 %s" % os.path.basename(path), "ok")
+        else:
+            # 没在录制：也要让人看到，打到日志里
+            _log("环岛诊断（未录制）：" + " | ".join(x[len("@RING "):] for x in lines[1:-1]))
 
     def toggle_rec():
         if ui["rec"] is not None:
@@ -2635,6 +2721,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             if line.startswith("@EVT "):
                 on_evt(line[5:].strip())      # 发车/停车事件 → 自动录制
                 continue
+            if line.startswith("@RING"):
+                on_ring_line(line)            # 停车时的环岛诊断 → ring_diag.txt
+                continue
             if pm.on_line(line):
                 if line.startswith("@PEND"):
                     ui["param_ask_t"] = 0.0        # 参数表回来了，不用补发
@@ -3254,6 +3343,20 @@ def selftest():
     diagnostic = parse_telem(body + struct.pack("<BbbbII", 3, -1, -1, 0, 123, 4) + bytes((7, 2)))
     assert diagnostic["ring_reason"] == 7 and diagnostic["ring_hits"] == 2
 
+    # 停车时车端回传的 @RING 文本块：要从字节流里整块取出来（和二进制帧共存）
+    p_ring = Parser()
+    p_ring.feed(b"plain text before\r\n"
+                b"@RING BEGIN ev=1\r\n"
+                b"@RING NM total=1 b0=0 b1=0 b2=0 b3=0 b4=0 b5=0 b6=0 b7=0\r\n"
+                b"@RING EV n=1 side=-1 ph=3 rs=7 c=0 g=0[00000000] h=0\r\n"
+                b"@RING END\r\n")
+    rd = RingDump()
+    blocks = [b for b in (rd.feed(ln) for ln in p_ring.take_lines()) if b]
+    assert len(blocks) == 1 and len(blocks[0]) == 4, blocks
+    assert blocks[0][0].startswith("@RING BEGIN") and blocks[0][-1] == "@RING END"
+    # 没有 BEGIN 的零散行（比如只有一行手抖的 @RING END）不能拼出半块
+    assert RingDump().feed("@RING END") is None
+
     # 环岛标签：闭环相位优先；遥控时（相位 0）用视觉证据，300ms 才算“识别到”
     assert ring_badge(0, 0, 0, 0)[2] is False
     assert ring_badge(0, 0, -1, 100)[0] == "环岛 左 · 检测中"
@@ -3396,6 +3499,15 @@ def selftest():
             assert len(list(csv.DictReader(f))) == 1
         rec.add(w, h, rgb, dict(t_ms=1234, err=1.5, err_f=1.2, steer=0.1, speed=0.5,
                                 lane=0, lost=0, valid=1, duty_l=100, duty_r=90, fps=30))
+        # 停车时车端回传的环岛诊断 → ring_diag.txt
+        ring_lines = ["@RING BEGIN ev=1",
+                      "@RING NM total=312 b0=0 b1=0 b2=0 b3=0 b4=60 b5=80 b6=5 b7=3",
+                      "@RING ST reason=5 conf_fail=2 pmax=2 blocked=0 faults=1"
+                      " turn=250 loop=1140 lf=49 lfb=23",
+                      "@RING EV n=1 side=-1 ph=3 rs=7 c=1 g=64[01000000] h=2 e=9 d=60"
+                      " t=250 x=1140 y=0 tt=2100 p=1 ls=0 ts=12345 b=23 em=18",
+                      "@RING END"]
+        rec.set_ring_dump(ring_lines)
         d = rec.finish()
         assert os.path.exists(os.path.join(d, "playback.html")), "回放网页没生成"
         assert os.path.exists(os.path.join(d, "frames", "f00000.png")), "帧没保存"
@@ -3407,9 +3519,15 @@ def selftest():
         assert "_0001f_" in base, "帧数和实际不符: %s" % base
         meta = json.load(open(os.path.join(d, "meta.json"), encoding="utf-8"))
         assert meta["name"] == base and meta["frames"] == 1, "meta.json 和改名后的文件夹不一致"
+        diag = os.path.join(d, "ring_diag.txt")
+        assert os.path.exists(diag), "ring_diag.txt 没生成"
+        txt = open(diag, encoding="utf-8").read()
+        assert txt.count("@RING") == 5, "环岛诊断行数不对"
+        assert "g=64[01000000]" in txt and "lfb=23" in txt, "环岛诊断内容不对"
+        assert meta.get("ring_diag") is True, "meta.json 没标出 ring_diag"
         latest = open(os.path.join(tmp, "latest.txt"), encoding="utf-8").read().strip()
         assert latest == base, "latest.txt 没跟着改名更新"
-        print("录制自检通过：帧+telemetry.csv+events.log+playback.html，"
+        print("录制自检通过：帧+telemetry.csv+events.log+playback.html+ring_diag.txt，"
               "目录名带帧数/时长 -> %s" % base)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

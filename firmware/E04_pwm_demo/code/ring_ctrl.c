@@ -15,9 +15,10 @@ ring_params_t ring_params = {
     .err_max = RING_ERR_MAX, .far_row = RING_FAR_ROW,
     .notring_pct = 75, .notring_ms = 600,
     /* v10：出环改成视觉判据（内边线远端消失 + 主线重新顶到远端） */
-    .exit_vision = 1, .exit_n = 4, .exit_min_ms = 500, .exit_row = 45,
-    /* v11：环内纯视觉（线断了靠"保持上一次转角"，不再给固定开环角） */
-    .loop_mode = 1,
+    .exit_vision = 1, .exit_n = 4, .exit_min_ms = 1100, .exit_row = 45,
+    /* v11：环内纯视觉（线断了靠"保持上一次转角"，不再给固定开环角）
+     * v12：断线时再留一个 60% 的最低同向偏置，别让 hold 衰减到 0 被拉直 */
+    .loop_mode = 1, .blind_floor = 60,
 };
 ring_frame_t ring_frame;
 volatile int ring_mode;

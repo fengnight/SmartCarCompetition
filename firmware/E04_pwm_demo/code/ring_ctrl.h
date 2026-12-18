@@ -72,6 +72,12 @@ typedef struct {
      * 0 = 老办法：看不见就打一脚固定开环角 side×rsteer×rloopk。
      *     固定角对付不了六边形顶点那种"变半径"，实车一直卡在这里。 */
     int   loop_mode;
+    /* v12：纯视觉模式下断线时的"最小同向偏置"百分比(0~100)。
+     * control 的丢线保持会按 lost_hold 一路衰减到 0；实车 X=2640 那次就是
+     * 断线太久被拉直、冲出去了。留一个底：断线时至少还压着
+     * side×rsteer×rloopk×blind_floor% 的同向偏置。
+     * 0 = 完全交给"保持上一次转角"（衰减到 0 也不补）。 */
+    int   blind_floor;
 } ring_params_t;
 typedef struct {
     int evidence, tracked, left, right, straight;

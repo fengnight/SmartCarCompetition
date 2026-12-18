@@ -39,7 +39,61 @@ static void dbg_help(void)
     printf("   changed params are saved to Flash once before the next start\r\n");
     printf("---- RC drive (must end with Enter) ----\r\n");
     printf(" D<fwd>,<turn>  ints -100..100   D100,0 fwd   D-60,20 back+right\r\n");
+    printf(" y ring diag dump (also automatic on stop)\r\n");
     printf("--------------------------------------\r\n");
+}
+
+/* ============================================================
+ * 环岛诊断一次性回传（停车自动 + 命令 'y' 手动）
+ * ------------------------------------------------------------
+ * 屏幕环岛层里的那些数（G/P/NM/T/X/B/EM 和每次检测一条记录）原来只有
+ * 车上屏幕能看，录像复盘时完全看不到，只能靠"没有记录"猜。
+ * 这里在停车那一刻把它们打成一段纯文本（@RING … 行），上位机收下来
+ * 直接写进录像文件夹的 ring_diag.txt。
+ *
+ * 只用 printf 追加文本，不动二进制遥测/图像协议（帧头 A5 5A 不会出现在
+ * ASCII 里，两者可以共存）。调用点放在 @EVT STOP 之前，上位机才能在
+ * 录制收尾之前把文件落进当次文件夹。
+ * ============================================================ */
+void dbg_ring_dump(void)
+{
+    ring_state_t rs = app_ring_snapshot();
+    int i, n;
+    char gs[9];
+
+    printf("@RING BEGIN ev=%d\r\n", ring_log_total);
+
+    /* 1) 入口近似命中（屏幕 NM 行）：total = 只差 1~2 道门的帧数，
+     *    b0~b7 = 各道门当“凶手”的次数（直道上没有弧，不计）。 */
+    printf("@RING NM total=%u", (unsigned)ring_nm_total);
+    for (i = 0; i < 8; i++) printf(" b%d=%u", i, (unsigned)ring_nm_bit[i]);
+    printf("\r\n");
+
+    /* 2) 状态机 sticky 量：屏幕页 B 的 RS/F/H + 每次那条的 T/X/B。 */
+    printf("@RING ST reason=%d conf_fail=%u pmax=%u blocked=%d faults=%lu"
+           " turn=%u loop=%u lf=%u lfb=%u\r\n",
+           (int)rs.last_reason, (unsigned)rs.conf_fail, (unsigned)rs.pass_max,
+           rs.blocked ? 1 : 0, (unsigned long)rs.faults,
+           (unsigned)rs.turn_seen, (unsigned)rs.loop_seen,
+           (unsigned)rs.loop_frames, (unsigned)rs.loop_fb);
+
+    /* 3) 每次检测一条（新的在后），字段与屏幕环岛层一一对应。
+     *    g 同时给数字和 8 位门位字符串，读文件的人不用心算。 */
+    for (n = 0; n < ring_log_n; n++) {
+        const ring_event_t *e = &ring_log[n];
+        for (i = 0; i < 8; i++)
+            gs[i] = (e->gates & (1u << (7 - i))) ? '1' : '0';
+        gs[8] = '\0';
+        printf("@RING EV n=%d side=%d ph=%u rs=%u c=%u g=%u[%s] h=%u"
+               " e=%u d=%u t=%u x=%u y=%u tt=%u p=%u ls=%u ts=%u b=%u em=%u\r\n",
+               n + 1, (int)e->side, (unsigned)e->max_phase, (unsigned)e->reason,
+               (unsigned)e->conf_fail, (unsigned)e->gates, gs, (unsigned)e->hits,
+               (unsigned)e->ev_frames, (unsigned)e->t_conf, (unsigned)e->t_turn,
+               (unsigned)e->t_loop, (unsigned)e->t_exit, (unsigned)e->t_total,
+               (unsigned)e->pass_max, (unsigned)e->lane, (unsigned)e->t_start,
+               (unsigned)e->fallback, (unsigned)e->err_max);
+    }
+    printf("@RING END\r\n");
 }
 
 void dbg_init(void)
@@ -47,7 +101,7 @@ void dbg_init(void)
 #if DEBUG_USE_ASSISTANT
     seekfree_assistant_interface_init(SEEKFREE_ASSISTANT_DEBUG_UART);
 #endif
-    printf("\r\n[DBG] console ready (send 0/1/2/3/4/5/i/o/p/c/h)\r\n");
+    printf("\r\n[DBG] console ready (send 0/1/2/3/4/5/i/o/p/c/h/y)\r\n");
     dbg_help();
     bt_link_init();
 }
@@ -227,6 +281,7 @@ static void dbg_command(uint8 ch)
                    s_stat_err_max, (int)s_mode);
             break;
         case 'h': dbg_help(); break;
+        case 'y': dbg_ring_dump(); break;       /* 手动回传环岛诊断（停车时也会自动发） */
         default:
             (void)bt_link_command(ch);      /* b / v / g / x 由无线模块处理 */
             break;
@@ -247,6 +302,10 @@ void dbg_task(void)
         uint8 ev = app_evt_take();
         if (ev) {
             bt_link_flush();
+            /* 停车：先把这一趟的环岛诊断打出去（上位机写进录像文件夹），
+             * 再发 @EVT STOP。顺序不能反 —— 上位机收到 STOP 就结束录制，
+             * 之后到达的 @RING 只能进日志、进不了当次文件夹。 */
+            if (ev != APP_EVT_GO) dbg_ring_dump();
             switch (ev) {
             case APP_EVT_GO:         printf("@EVT GO\r\n");        break;
             case APP_EVT_STOP_USER:  printf("@EVT STOP USER\r\n"); break;
