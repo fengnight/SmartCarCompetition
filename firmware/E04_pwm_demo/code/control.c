@@ -222,6 +222,15 @@ void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *
         in->ring_cap = ring_params.speed * 0.75f;
     if (s->phase < R_CONFIRM || s->phase > R_EXIT) return;
     in->ring_cap = ring_params.speed;
+    if (s->polygon) {
+        /* Keep normal line control and its loss handling throughout. */
+        in->phase = R_IDLE;
+        if (s->target_x > 0 && in->valid && !in->lost) {
+            in->cam_err = (float)(s->target_x - 94);
+            in->lane_status = LANE_SHORT;
+        }
+        return;
+    }
     if (s->phase == R_EXIT) {
         in->blend = clampf(s->age / (float)RING_EXIT_MS, 0, 1);
     } else if (s->phase == R_TURN_IN || s->phase == R_LOOP) {
@@ -241,7 +250,10 @@ void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *
 void elements_tick(ring_state_t *r, fork_state_t *y, uint32_t now, int run,
                    int fresh, const ring_frame_t *f)
 {
-    int guard = fork_tick(y, now, run, fresh, r->phase >= R_TURN_IN,
+    int polygon = ring_params.en && (r->polygon ||
+        (fresh && f->tracked && f->fork.hex_entry && !r->blocked &&
+         r->phase <= R_CONFIRM && y->phase == F_IDLE));
+    int guard = fork_tick(y, now, run, fresh, polygon || r->phase >= R_TURN_IN,
                           f->evidence || r->phase == R_CONFIRM, &f->fork);
     ring_tick(r, now, run && !guard, fresh, f);
 }

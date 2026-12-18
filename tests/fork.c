@@ -38,8 +38,59 @@ static void step(fork_frame_t f,int evidence)
     elements_tick(&ring,&state,tick,1,1,&r);
     if (state.phase!=F_IDLE) assert(ring.phase==R_IDLE);
 }
+static void polygon_test(void)
+{
+    fork_row_t rows[FORK_ROWS];
+    for (int i=0;i<FORK_ROWS;++i)
+        rows[i]=(fork_row_t){94,i==5 ? -1 : 94+7*fork_abs(i-5)+6};
+    fork_frame_t enter=fork_geometry(rows,94), line={.clear=1};
+    assert(enter.hex_entry && !enter.hex_exit && enter.branch_x>110);
+    for (int i=0;i<5;++i) rows[i].right=-1;
+    assert(!fork_geometry(rows,94).hex_entry);
+    for (int i=6;i<FORK_ROWS;++i) rows[i].left+=3*(i-5);
+    fork_frame_t leave=fork_geometry(rows,94);
+    assert(!leave.hex_entry && leave.hex_exit && leave.road_x<leave.branch_x);
+    for (int enabled=0;enabled<=1;++enabled) {
+        fork_params.enabled=enabled;
+        step(enter,0);
+        assert(ring.phase==R_CONFIRM);
+        step(enter,0);
+        assert(ring.phase==R_TURN_IN && ring.polygon);
+        control_input_t in={.valid=1};
+        ring_apply(&in,&ring,&(ring_frame_t){0});
+        assert(in.phase==R_IDLE && in.circle_bias==0 && in.cam_err>0);
+        for(int i=0;i<5;++i) step(enter,0);
+        for(int i=0;i<3;++i) step(line,0);
+        assert(ring.phase==R_LOOP && !ring_mode);
+        for(int i=0;i<5;++i) step(leave,0);
+        assert(ring.phase==R_LOOP && !ring.target_x);
+        for(int i=0;i<55;++i) step(line,0);
+        for(int i=0;i<4;++i) step(leave,0);
+        assert(ring.phase==R_EXIT && ring.target_x==leave.road_x);
+        for(int i=0;i<3;++i) step(line,0);
+        assert(ring.phase==R_COOLDOWN);
+        for(int i=0;i<41;++i) step(line,0);
+        assert(ring.phase==R_IDLE && !ring.polygon);
+    }
+    step(enter,0);
+    step(line,0);
+    assert(ring.phase==R_IDLE && !ring.polygon);
+    for(int lost=0;lost<2;++lost) {
+        step(enter,0);
+        step(enter,0);
+        assert(ring.phase==R_TURN_IN);
+        tick+=lost ? 20 : 151;
+        elements_tick(&ring,&state,tick,1,lost,&(ring_frame_t){0});
+        assert(ring.phase==R_IDLE && ring.blocked && !ring.target_x);
+        assert(ring.reason==(lost ? R_REASON_NO_TRACK : R_REASON_NO_FRAME));
+        for(int i=0;i<41;++i) step(line,0);
+    }
+    puts("Polygon entry, normal tracking, exit and cooldown passed");
+}
 int main(void)
 {
+    polygon_test();
+    tick=0xffffff80u;
     fork_frame_t line={.clear=1};
     fork_row_t straight[FORK_ROWS];
     for(int i=0;i<FORK_ROWS;++i) straight[i]=(fork_row_t){94,-1};

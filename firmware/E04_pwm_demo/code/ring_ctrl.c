@@ -137,11 +137,12 @@ static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
         s->loop_frames = s->loop_fb = 0;
     }
     if (phase == R_IDLE) {
+        s->polygon = s->target_x = 0;
         s->error = 0;
         s->edge_ok = 0;
     }
     ring_active = (phase != R_IDLE) ? 1 : 0;
-    ring_mode = phase == R_LOOP ? s->side : 0;
+    ring_mode = phase == R_LOOP && !s->polygon ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
 }
 
@@ -219,11 +220,60 @@ void ring_log_assist(float correction)
     if (ev_on && v > ev.assist_milli) ev.assist_milli = (uint16_t)v;
 }
 
+/* Only junctions override the normal line target. A stable single stripe
+ * separates entry from exit so a lingering vertex cannot end the lap. */
+static void polygon_tick(ring_state_t *s, uint32_t now, const fork_frame_t *v)
+{
+    const ring_params_t *p = &ring_params;
+    s->target_x = 0;
+    switch (s->phase) {
+    case R_CONFIRM:
+        if (!v->hex_entry) {
+            s->reason = R_REASON_EVIDENCE_GAP;
+            ev.reason = (uint8_t)s->reason;
+            ev_tend = now;
+            enter(s, R_IDLE, now);
+        } else if (++s->hits >= p->entry_n) {
+            ev_live = 1;
+            ev.reason = R_REASON_NONE;
+            ev.t_conf = ms_clamp(now - ev_t0);
+            enter(s, R_TURN_IN, now);
+            s->target_x = v->branch_x;
+        }
+        break;
+    case R_TURN_IN:
+        s->target_x = v->branch_x;
+        s->hits = v->clear ? s->hits+1 : 0;
+        if (s->hits >= 3) enter(s, R_LOOP, now);
+        else if (s->age >= (uint32_t)p->turn_ms)
+            abort_ring(s, now, R_REASON_NO_TRACK);
+        break;
+    case R_LOOP:
+        ++s->loop_frames;
+        ev.frames = s->loop_frames;
+        if (s->age >= (uint32_t)p->exit_min_ms && v->hex_exit) {
+            s->target_x = v->road_x;
+            ++s->hits;
+            ev.exit_hits = (uint8_t)s->hits;
+            if (s->hits >= p->exit_n) enter(s, R_EXIT, now);
+        } else s->hits = 0;
+        break;
+    case R_EXIT:
+        s->target_x = v->road_x;
+        s->hits = v->clear ? s->hits+1 : 0;
+        if (s->hits >= 3) enter(s, R_COOLDOWN, now);
+        else if (s->age >= 600u) abort_ring(s, now, R_REASON_NO_TRACK);
+        break;
+    default: break;
+    }
+}
+
 void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring_frame_t *f)
 {
     const ring_params_t *p = &ring_params;
     uint32_t elapsed = now - s->since;
-    int side = f->tracked ? f->evidence : 0;
+    int polygon = f->tracked && f->fork.hex_entry;
+    int side = polygon ? 1 : (f->tracked ? f->evidence : 0);
     s->age = elapsed;
     if (!enabled || !p->en) {
         if (ev_on) {            /* 跑着跑着被停车：把这一条也记下来 */
@@ -264,6 +314,22 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     }
     /* 本趟见过的最长"连续过门"帧数：判断 rentryn 能设多大而不误伤真环岛 */
     if (fresh && f->gate_pass > (int)s->pass_max) s->pass_max = (uint8_t)f->gate_pass;
+
+    if (fresh && polygon && !s->polygon && !s->blocked && s->phase <= R_CONFIRM) {
+        ev_begin(now, 1, f->lane);
+        s->polygon = 1;
+        s->side = 1;
+        s->started = now;
+        s->reason = R_REASON_NONE;
+        enter(s, R_CONFIRM, now);
+    }
+    if (s->polygon && s->phase != R_COOLDOWN) {
+        if (fresh) {
+            if (!f->tracked) abort_ring(s, now, R_REASON_NO_TRACK);
+            else polygon_tick(s, now, &f->fork);
+        }
+        return;
+    }
 
     if (fresh && (s->phase == R_TURN_IN || s->phase == R_LOOP))
         measure_inner(s, f);

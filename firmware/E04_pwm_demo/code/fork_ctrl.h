@@ -8,6 +8,7 @@ typedef struct {
     float speed;
 } fork_params_t;
 typedef struct {
+    int hex_entry, hex_exit, branch_x, road_x;
     int entry, merge, clear, paired, suppressed;
     int target[2], common; /* image columns, negative when unavailable */
 } fork_frame_t;

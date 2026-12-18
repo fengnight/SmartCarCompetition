@@ -111,6 +111,7 @@ void ring_log_assist(float correction);
 typedef struct {
     ring_phase_t phase;
     int side, hits, blocked;
+    int polygon, target_x;
     int miss;                 /* R_CONFIRM 里连续丢帧数：丢 1 帧容忍，丢 2 帧才撤销 */
     int edge_ok, loss;
     float error;

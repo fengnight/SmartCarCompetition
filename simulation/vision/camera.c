@@ -1490,10 +1490,12 @@ void image_process()
     // 【输出更新】检查跟踪状态，随后置 cam_err_updated 通知读取方。
     //丢线处理
     (void)check_lost_lane(tracked_point);
-    if (fork_params.enabled && !mode) {
+    if ((fork_params.enabled || ring_params.en) && !mode) {
         ring_frame.fork = fork_scan(last_start_x);
+        if (!fork_params.enabled)
+            ring_frame.fork.entry = ring_frame.fork.merge = 0;
         if (!tracked_point || m7_0_data.lost_lane_flag) {
-            ring_frame.fork.entry = ring_frame.fork.merge = ring_frame.fork.clear = 0;
+            ring_frame.fork = (fork_frame_t){0};
         }
     }
     ring_frame.tracked = tracked_point;

@@ -8,8 +8,8 @@ build.log          编译日志（FLASH/RAM 占用）
 
 编译环境：MounRiver Studio 2 自带 RISC-V GCC 8.2.0
 编译结果：0 warning / 0 error
-          FLASH 123,448 B / 256 KB (47.1%)
-          RAM   42,176 B / 63 KB  (65.4%)
+          FLASH 144,964 B / 256 KB (55.30%)
+          RAM   43,396 B / 63 KB  (67.27%)
 
 注意：
 - 这个 hex 对应 VisionTrack **ver.1** 源码（控制 v2 + 在线调参，含默认参数）。
