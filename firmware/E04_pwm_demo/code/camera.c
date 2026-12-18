@@ -412,6 +412,12 @@ void get_center_line(uint8_t start_y, uint8_t dy, uint8_t* go_left, uint8_t* go_
             , HALF_SEARCH_WIDTH + fast_abs(circle_search_intension) * 2);
         /* Record actual detections before center-line extrapolation. */
         if (start_y - i <= TRACK_FAR_1) {
+            /* 近处那一行单独记一份：入环打角时远端经常是空的，
+             * 入环完成判定和环内贴线都用近处这条。 */
+            if (ring_frame.near_left < 0 && l_edge_x[i] >= 0)
+                ring_frame.near_left = l_edge_x[i];
+            if (ring_frame.near_right < 0 && r_edge_x[i] >= 0)
+                ring_frame.near_right = r_edge_x[i];
             ring_frame.left = l_edge_x[i];
             ring_frame.right = r_edge_x[i];
         }
@@ -1399,6 +1405,7 @@ void image_process()
     int mode = ring_mode;
     ring_frame = (ring_frame_t){0};
     ring_frame.left = ring_frame.right = -1;
+    ring_frame.near_left = ring_frame.near_right = -1;
     if (mode) {
         left_search = mode < 0;
         right_search = mode > 0;
@@ -1535,7 +1542,7 @@ void image_process()
             if (crossing) dbg |= R_GATE_CROSS;
             if (center_x_cnt < 3) dbg |= R_GATE_FEW;
             if (m7_0_data.lane_status == LANE_Z_CURVE) dbg |= R_GATE_ZCURVE;
-            if (center_end_row >= 45) dbg |= R_GATE_FAR;
+            if (center_end_row >= RING_FAR_ROW) dbg |= R_GATE_FAR;
             if (fabsf(avr_err) >= 6.0f) dbg |= R_GATE_ERR;
 
             if (!dbg) {

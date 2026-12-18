@@ -170,12 +170,13 @@ control_output_t control_update(control_state_t *st,
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
     float steer = st->steer_cmd;
-    /* 环岛/直角弯打角是定时开环动作，不跟随视觉有效性：
-     * 车头一甩，线本来就会丢一两帧，这时若撤掉打角，PD 会按旧误差
-     * 往反方向打，实车上就是入环时来回甩、进得很不稳。 */
-    int active_turn = in->circle_bias != 0.0f;
-    if (active_turn)
-        steer = clampf(in->circle_bias, -p->steer_max, p->steer_max);
+    /* 环岛打角为主，但保留 20% 的 PD 修正：
+     * 纯开环对车体左右不对称（电机/轮胎/重心）太敏感，左右环需要
+     * 的转角不一样时会直接冲出赛道；全交给 PD 又会被丢线抢走方向。 */
+    if (in->circle_bias != 0.0f) {
+        steer = clampf(0.8f * in->circle_bias + 0.2f * st->steer_cmd,
+                       -p->steer_max, p->steer_max);
+    }
     float d = steer * p->diff_gain;
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);
@@ -209,11 +210,21 @@ void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *
      * 丢一两帧线不应该让它停掉，否则 PD 会抢方向。 */
     if (s->phase == R_TURN_IN) in->circle_bias = s->side * ring_params.steer;
 
+    /* 环内贴的是内边线：优先用近处那一行，远端行在大转角时经常是空的 */
+    int x = s->side < 0 ? f->near_left : f->near_right;
+    if (x < 0) x = s->side < 0 ? f->left : f->right;
+
+    if (s->phase == R_LOOP) {
+        if (in->valid && f->tracked && x >= 0 && !f->straight) {
+            in->cam_err = (float)(x - 94 - s->side * ring_params.offset_px);
+        } else {
+            /* 看不到内边线时给一个兜底环内转角：
+             * 六边形顶点压线时线一定会断，0.45 太小掰不过 60°，
+             * 所以系数提到 0.9（见 ring_ctrl.h 的 RING_LOOP_FALLBACK_K）。 */
+            in->circle_bias = s->side * ring_params.steer * ring_params.loop_k;
+        }
+    }
+
     if (!in->valid || !f->tracked) return;     /* 环内贴内边线才必须线有效 */
     in->lane_status = LANE_CIRCLE;
-    if (s->phase == R_LOOP) {
-        int x = s->side < 0 ? f->left : f->right;
-        if (x >= 0 && !f->straight)
-            in->cam_err = (float)(x - 94 - s->side * ring_params.offset_px);
-    }
 }

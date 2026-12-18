@@ -43,12 +43,14 @@ static char   s_txt[20];
  *   L/R = 入环方向
  *   G   = 8 道判定的失败情况，1 = 这道没过，从左到右是 bit7..bit0
  *         （bit 定义见 ring_ctrl.h 的 R_GATE_xxx） */
-static int    s_ring_ev;          /* 候选帧计数 */
+static int    s_ring_ev;          /* 候选帧计数（含没在 RUN 时的） */
+static int    s_ring_ev_run;      /* 其中在 RUN 状态下的帧数 */
 static int    s_ring_dbg;         /* 出现过的失败门位（按位或） */
 static int    s_ring_phase;       /* 最近一次非空闲相位 */
 static int    s_ring_side;        /* 最近一次入环方向 */
 static int    s_ring_run_prev;    /* 上一轮是否在跑，用于检测起跑沿 */
-static int    s_ring_reason;      /* 最近一次撤销的原因码 */
+static int    s_ring_reason;      /* 最近一次撤销/失败的原因码 */
+static int    s_ring_reason_seen; /* 上一次看到的原因码，用来捕获变化 */
 static int    s_ring_hits;        /* 最近一次打角/环内的命中数 */
 static int    s_ring_miss;        /* 最近一次确认阶段的丢帧数 */
 static uint32 s_ring_faults;      /* 已看到的撤销次数，用于捕获新原因 */
@@ -70,6 +72,8 @@ static void ui_ring_track(void)
         s_ring_phase = 0;
         s_ring_side = 0;
         s_ring_reason = 0;
+        s_ring_reason_seen = R_REASON_NOT_RUNNING;
+        s_ring_ev_run = 0;
         s_ring_hits = 0;
         s_ring_miss = 0;
     }
@@ -91,6 +95,14 @@ static void ui_ring_track(void)
         s_ring_faults = rs.faults;
         s_ring_reason = (int)rs.reason;
     }
+    /* 确认阶段失败（证据中断/断帧）不走 abort_ring，faults 不增加，
+     * 所以要单独盯着 reason 的变化，否则屏幕上永远显示 RS0。 */
+    if (rs.reason != s_ring_reason_seen) {
+        s_ring_reason_seen = (int)rs.reason;
+        if (rs.reason != R_REASON_NONE && rs.reason != R_REASON_NOT_RUNNING)
+            s_ring_reason = (int)rs.reason;
+    }
+    if (running && ring_frame.evidence) ++s_ring_ev_run;
 }
 
 static void ui_adjust(float d)
@@ -178,9 +190,10 @@ static void ui_status(void)
          *   页A E04R2L G00110010 = 候选帧 / 相位 / 方向 / 门位
          *   页B RS7 F3 H1 M1     = 撤销原因 / 撤销次数 / 命中 / 丢帧 */
         if ((now / 2000u) & 1u) {
-            snprintf(s_txt, sizeof(s_txt), "RS%d F%u H%d M%d",
+            snprintf(s_txt, sizeof(s_txt), "RS%d F%u H%d W%d",
                      s_ring_reason, (unsigned)(s_ring_faults > 99u ? 99u : s_ring_faults),
-                     s_ring_hits > 9 ? 9 : s_ring_hits, s_ring_miss > 9 ? 9 : s_ring_miss);
+                     s_ring_hits > 9 ? 9 : s_ring_hits,
+                     s_ring_ev_run > 99 ? 99 : s_ring_ev_run);
         } else {
             /* E04R2L G00110010 = 16 字符，竖屏刚好一屏宽 */
             snprintf(s_txt, sizeof(s_txt), "E%02dR%d%s G%d%d%d%d%d%d%d%d",

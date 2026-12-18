@@ -10,18 +10,36 @@ typedef enum {
 typedef struct {
     int en, conf_ms, turn_ms, loop_ms, exit_ms, cool_ms, max_ms, offset_px;
     float steer, speed;
+    /* 环内丢内边线时的兜底转角系数：circle_bias = side × steer × loop_k。
+     * 六边形顶点压线时线一定会断，这个值决定"顶点补的那一脚"有多大。 */
+    float loop_k;
 } ring_params_t;
 typedef struct {
     int evidence, tracked, left, right, straight;
     int corner_row;
     float corner;
+    /* 近处那一行（车头前面）的左右边线，-1 = 没搜到。
+     * 打角/环内贴线用它们：远端行在大转角时经常是空的。 */
+    int near_left, near_right;
     /* 入口判定的失败门位（bit0~bit7），没有串口时由屏幕显示。
      * 0 = 这一帧所有门都过了（发布候选）。 */
     int dbg;
 } ring_frame_t;
 /* 入口候选保持帧数：一次认出后继续当作候选，约 140ms @42fps。
  * 缓解"只闪一帧、下一帧就没了"的问题。 */
-#define RING_HOLD_FRAMES 6
+#define RING_HOLD_FRAMES 10
+
+/* 入口门：中线必须顶到多远的行才算"主线继续向前"。
+ * 原来是 45，实车上入口分叉处中线经常断在 50~60 行，导致候选几乎出不来。 */
+#define RING_FAR_ROW 60
+
+/* 环内丢内边线时的兜底转角系数：circle_bias = side × rsteer × 这个系数。
+ * 六边形顶点压线时线一定会断，0.45 掰不过 60°，提到 0.9。 */
+#define RING_LOOP_FALLBACK_K 0.9f
+
+/* 打角最短时间：到点前不允许"几何收尾"提前进入环内，
+ * 防止刚起步就偶然看到内边线、结果转角不够冲出去。 */
+#define RING_TURN_MIN_MS 150
 
 /* 入口门位：bit0..bit7 分别对应下面 8 道判定，1 = 这道门没过。
  * 没有串口时用屏幕显示，用来判断到底卡在哪一道。 */

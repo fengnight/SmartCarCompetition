@@ -54,13 +54,15 @@ static const param_desc_t s_desc[] = {
     { "rexit", &ring_params.exit_ms, 1, 300.0f, 150.0f, 600.0f, 10.0f, 50.0f, 0 },
     { "rcool", &ring_params.cool_ms, 1, 800.0f, 300.0f, 2000.0f, 20.0f, 100.0f, 0 },
     { "rmax", &ring_params.max_ms, 1, 7000.0f, 4000.0f, 7000.0f, 100.0f, 500.0f, 0 },
-    { "roff", &ring_params.offset_px, 1, 6.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
+    { "roff", &ring_params.offset_px, 1, 12.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
     { "rsteer", &ring_params.steer, 0, 0.75f, 0.3f, 0.85f, 0.01f, 0.05f, 2 },
-    { "rspeed", &ring_params.speed, 0, 0.32f, 0.25f, 0.45f, 0.01f, 0.05f, 2 },
+    { "rspeed", &ring_params.speed, 0, 0.32f, 0.10f, 0.45f, 0.01f, 0.05f, 2 },
     { "corn_en", &corner_params.enabled, 1, 1, 0, 1, 1, 1, 0 },
     { "corn_ms", &corner_params.limit_ms, 1, 420, 100, 650, 10, 50, 0 },
     { "corn_v", &corner_params.speed, 0, 0.30f, 0.15f, 0.45f, 0.01f, 0.05f, 2 },
     { "corn_k", &corner_params.steer, 0, 0.68f, 0.2f, 0.85f, 0.01f, 0.05f, 2 },
+    /* 追加在表尾：老记录按索引读，新增项取默认值，不会打乱已存参数 */
+    { "rloopk", &ring_params.loop_k, 0, 0.90f, 0.00f, 1.50f, 0.05f, 0.10f, 2 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -73,7 +75,7 @@ static const param_desc_t s_desc[] = {
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      4u
+#define PS_VERSION      5u
 #define PS_MAX          40
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
@@ -281,8 +283,16 @@ int param_store_load(void)
         s_loaded = 1;
         return 0;
     }
-    if (p->version != PS_VERSION && p->version != 3u) return -2; /* 老版本记录，丢掉 */
-    if (p->count != (uint16)(p->version == 3u ? PS_N - 4 : PS_N) || p->count > PS_MAX) return -3;
+    if (p->version != PS_VERSION && p->version != 3u && p->version != 4u)
+        return -2;                                   /* 更老的记录，丢掉 */
+    {
+        /* v3 比现在少 5 个参数（v4 加 4 个、v5 加 rloopk 1 个），v4 比现在少 1 个。
+         * 按 count 校验后只读已有的前 count 个，缺的用编译默认值补，
+         * 这样烧新固件不会把车上已经调好的参数冲掉。 */
+        int expect = (p->version == 3u) ? (PS_N - 5)
+                   : (p->version == 4u) ? (PS_N - 1) : PS_N;
+        if ((int)p->count != expect || p->count > PS_MAX) return -3;
+    }
     if (p->tail != 0xA55Au)     return -4;
 
     crc = ps_crc16((const uint8 *)p, (uint32)offsetof(ps_record_t, crc));

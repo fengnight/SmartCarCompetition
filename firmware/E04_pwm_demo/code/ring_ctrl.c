@@ -1,6 +1,6 @@
 #include "ring_ctrl.h"
 
-ring_params_t ring_params = {1,100,400,1100,300,800,7000,6,0.75f,0.32f};
+ring_params_t ring_params = {1,100,400,1100,300,800,7000,6,0.75f,0.32f,RING_LOOP_FALLBACK_K};
 ring_frame_t ring_frame;
 volatile int ring_mode;
 volatile int ring_active;
@@ -30,7 +30,11 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     const ring_params_t *p = &ring_params;
     uint32_t elapsed = now - s->since;
     int side = f->tracked ? f->evidence : 0;
-    int edge = s->side < 0 ? f->left : f->right;
+    /* 入环完成判定用近处边线：打角时远端那一行经常是空的（转得越大越空）。
+     * 环内/出环判定仍用远端：内边线在远端消失才算到出口。 */
+    int far_edge = s->side < 0 ? f->left : f->right;
+    int edge = s->side < 0 ? f->near_left : f->near_right;
+    if (edge < 0) edge = far_edge;
     if (!enabled || !p->en) {
         if (!p->en) s->reason = R_REASON_DISABLED;
         else if (s->reason == R_REASON_NONE) s->reason = R_REASON_NOT_RUNNING;
@@ -72,7 +76,7 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             ++s->hits;
             if (elapsed >= (uint32_t)p->conf_ms)
                 enter(s, R_TURN_IN, now);
-        } else if (s->miss < 1) {
+        } else if (s->miss < 2) {
             /* 允许丢 1 帧再确认：入口处车头一晃、光斑一闪、阈值临界都会让
              * 候选闪断一帧。以前一掉帧就整段作废（reason=5 证据中断），
              * 实车上几乎永远凑不够连续帧，所以进不了环。
@@ -90,10 +94,14 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
             if (f->tracked && edge >= 0 && !f->straight) ++s->hits;
             else s->hits = 0;
         }
-        if (elapsed >= (uint32_t)p->turn_ms) {
-            /* 打角甩头时丢一两帧是常态，只看"最后有没有连续 2 帧"几乎每圈
-             * 都会判失败（reason 7），然后 PD 立刻抢方向、车就来回甩。
-             * 改成：这一相里见过线就认。 */
+        /* 几何收尾：连续 2 帧接住内边线就提前进环，turn_ms 只当上限。
+         * 左右两个入口需要的打角时长本来就不一样，固定时长只能顾一边。
+         * 最短时间 RING_TURN_MIN_MS 防止刚起步偶然看到内边线就收手。 */
+        if (s->hits >= 2 && elapsed >= RING_TURN_MIN_MS) {
+            enter(s, R_LOOP, now);
+        } else if (elapsed >= (uint32_t)p->turn_ms) {
+            /* 到了上限：这一相里见过线也认，别因为末尾丢两帧就判失败
+             * （reason 7 撤销后 PD 立刻抢方向，车就来回甩）。 */
             if (s->hits >= 2 || s->seen) enter(s, R_LOOP, now);
             else abort_ring(s, now, R_REASON_NO_INNER_EDGE);
         }
@@ -102,7 +110,7 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
             abort_ring(s, now, R_REASON_NO_EXIT);
         } else if (fresh && elapsed >= (uint32_t)p->loop_ms) {
-            if (f->tracked && (edge < 0 || f->straight)) ++s->hits;
+            if (f->tracked && (far_edge < 0 || f->straight)) ++s->hits;
             else s->hits = 0;
             if (s->hits >= 3) enter(s, R_EXIT, now);
         }
