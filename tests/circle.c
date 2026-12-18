@@ -97,16 +97,16 @@ int main(void)
            interrupted.conf_fail == 1);
     exercise(-1,0);
     exercise(1,UINT32_MAX-200);
-    /* 直道上持续给同向证据：不再因为 straight 撤销入环，
-     * 但要能自己走完一圈回到待机，不能挂死。 */
+    /* 直道上持续给同向证据：不因为 straight 撤销入环，但也别傻跑完整个环岛相。
+     * v9 起"环内一直是直道/一直看不到内边线"算假环（NOT_RING），直接撤销回待机。 */
     ring_state_t s={0};
     ring_frame_t f={.evidence=-1,.tracked=2,.left=70,.right=118,
                     .near_left=70,.near_right=118,.straight=1};
     uint32_t t=0;
     int guard;
-    for (guard=0; guard<400 && s.phase!=R_COOLDOWN; ++guard, t+=20)
+    for (guard=0; guard<400 && s.faults==0; ++guard, t+=20)
         ring_tick(&s,t,1,1,&f);
-    assert(s.phase==R_COOLDOWN && s.faults==0);
+    assert(s.phase==R_IDLE && s.faults==1 && s.reason==R_REASON_NOT_RING);
     f.evidence=0;
     for (guard=0; guard<100 && s.phase!=R_IDLE; ++guard, t+=20)
         ring_tick(&s,t,1,1,&f);
@@ -265,6 +265,43 @@ int main(void)
         for (t7=120; t7<700 && s7.phase==R_TURN_IN; t7+=20)
             ring_tick(&s7,(uint32_t)t7,1,1,&f7);
         assert(s7.turn_seen>=350);                        /* 走 rturn 兜底 */
+    }
+
+    /* v9：假环判定 —— 进了环内却几乎一直看不到内边线（全程开环兜底），
+     * 说明根本没进环，必须尽早撤销，而不是傻跑完 6 个相位。 */
+    {
+        ring_state_t s8={0};
+        ring_frame_t f8={.evidence=-1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118,.cam_err=60.0f};
+        int t8;
+        ring_tick(&s8,0,1,1,&f8);
+        ring_tick(&s8,100,1,1,&f8);
+        assert(s8.phase==R_TURN_IN);
+        for (t8=120; t8<900 && s8.phase==R_TURN_IN; t8+=20)
+            ring_tick(&s8,(uint32_t)t8,1,1,&f8);
+        assert(s8.phase==R_LOOP);
+        f8.near_left = f8.near_right = -1;    /* 整行没线：只有兜底 */
+        f8.left = f8.right = -1;
+        for (; t8<2500 && s8.phase==R_LOOP; t8+=20)
+            ring_tick(&s8,(uint32_t)t8,1,1,&f8);
+        assert(s8.faults==1 && s8.reason==R_REASON_NOT_RING && s8.blocked);
+        assert(s8.loop_fb > 0 && s8.loop_fb >= s8.loop_frames);
+    }
+
+    /* v9：入口"近似命中"统计（给"某个环岛连候选都没有"用） */
+    {
+        ring_log_reset(0);
+        ring_note_gates(0);                                  /* 全过：不算 */
+        ring_note_gates(R_GATE_ARC);                         /* 没看出弧：不算 */
+        ring_note_gates(R_GATE_ARC | R_GATE_FAR);            /* 弧没看出来：不算 */
+        ring_note_gates(R_GATE_FAR);                         /* 差一道：算，bit4 */
+        ring_note_gates(R_GATE_ERR | R_GATE_FEW);            /* 差两道：算，bit5+bit2 */
+        ring_note_gates(R_GATE_FAR|R_GATE_ERR|R_GATE_FEW);   /* 差三道：不算 */
+        assert(ring_nm_total==2);
+        assert(ring_nm_bit[4]==1 && ring_nm_bit[5]==1 && ring_nm_bit[2]==1);
+        assert(ring_nm_bit[0]==0 && ring_nm_bit[1]==0 && ring_nm_bit[6]==0);
+        ring_log_reset(0);                                   /* 清回干净状态 */
+        assert(ring_nm_total==0 && ring_nm_bit[4]==0);
     }
     return 0;
 }

@@ -1551,8 +1551,8 @@ void image_process()
             if (crossing) dbg |= R_GATE_CROSS;
             if (center_x_cnt < 3) dbg |= R_GATE_FEW;
             if (m7_0_data.lane_status == LANE_Z_CURVE) dbg |= R_GATE_ZCURVE;
-            if (center_end_row >= RING_FAR_ROW) dbg |= R_GATE_FAR;
-            if (fabsf(avr_err) >= 6.0f) dbg |= R_GATE_ERR;
+            if (center_end_row >= ring_params.far_row) dbg |= R_GATE_FAR;
+            if (fabsf(avr_err) >= ring_params.err_max) dbg |= R_GATE_ERR;
 
             if (!dbg) {
                 CircleType_t type = circle_process(last_start_x);
@@ -1585,6 +1585,10 @@ void image_process()
                 s_pass = 0;       /* 这一帧有门没过：连续计数归零 */
                 s_pass_side = 0;
             }
+            /* v9：近似命中统计 —— 单侧弧和主线延续都过了、只差 1~2 道门，
+             * 这种帧不会产生候选，但正是"某个环岛连候选都没有"的原因。
+             * 注意用**原始 dbg**，不能等下面那句按 ring_active 过滤后的值。 */
+            if (!ring_active) ring_note_gates(dbg);
         } else {
             /* 丢线 / 环内单边搜线时不保持旧候选 */
             s_hold = 0;

@@ -11,6 +11,9 @@ ring_params_t ring_params = {
     .entry_n = 1, .apex_ms = 0, .apex_k = 0.0f,
     /* v8：打角收手判据（默认即新行为，因为它治的正是实车那个 150ms 卡死） */
     .turn_min_ms = RING_TURN_MIN_MS, .done_px = 45.0f,
+    /* v9：入口门可调（默认值 = 老行为，看 NM 行再决定放宽哪一位）+ 假环判定 */
+    .err_max = RING_ERR_MAX, .far_row = RING_FAR_ROW,
+    .notring_pct = 75, .notring_ms = 600,
 };
 ring_frame_t ring_frame;
 volatile int ring_mode;
@@ -28,6 +31,27 @@ volatile int ring_active;
 ring_event_t ring_log[RING_LOG_N];
 int ring_log_n;
 int ring_log_total;
+
+/* 入口近似命中统计（v9）：见 ring_ctrl.h 的说明 */
+uint16_t ring_nm_total;
+uint16_t ring_nm_bit[8];
+
+void ring_note_gates(int dbg)
+{
+    int i, n = 0;
+
+    dbg &= 0xFF;
+    if (!dbg) return;
+    /* 单侧弧没看出来(bit6) 或主线没延续(bit7)：这根本不像环岛，不算近似命中，
+     * 否则直道上每帧都会记一笔（直道本来就看不出弧）。 */
+    if (dbg & (R_GATE_ARC | R_GATE_STEM)) return;
+    for (i = 0; i < 8; i++) if (dbg & (1 << i)) ++n;
+    if (n > 2) return;                 /* 差 3 道以上就不叫"差一点"了 */
+
+    if (ring_nm_total < 0xFFFFu) ++ring_nm_total;
+    for (i = 0; i < 8; i++)
+        if ((dbg & (1 << i)) && ring_nm_bit[i] < 0xFFFFu) ++ring_nm_bit[i];
+}
 
 static ring_event_t ev;         /* 正在累计的一次检测 */
 static int      ev_on;          /* 1 = 正在累计 */
@@ -51,9 +75,13 @@ static void ev_clear(void)
 
 void ring_log_reset(uint32_t now)
 {
+    int i;
+
     ring_log_n = 0;
     ring_log_total = 0;
     ring_run_t0 = now;
+    ring_nm_total = 0;
+    for (i = 0; i < 8; i++) ring_nm_bit[i] = 0;
     ev_clear();
 }
 
@@ -112,6 +140,10 @@ static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
     s->hits = 0;
     s->miss = 0;
     s->seen = 0;
+    if (phase == R_LOOP) {          /* 进环内：假环判定的计数从头开始 */
+        s->loop_frames = 0;
+        s->loop_fb = 0;
+    }
     ring_active = (phase != R_IDLE) ? 1 : 0;
     ring_mode = phase == R_LOOP ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
@@ -180,16 +212,22 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     if (fresh && f->gate_pass > (int)s->pass_max) s->pass_max = (uint8_t)f->gate_pass;
 
     /* 环内第一个顶点的诊断：贴住内边线的帧 vs 走"丢线兜底"的帧。
-     * 顶点转不过去时，B（兜底帧数）会明显变大，EM（最大偏差）也会拉高。 */
-    if (fresh && s->phase == R_LOOP && ev_on) {
+     * 顶点转不过去时，B（兜底帧数）会明显变大，EM（最大偏差）也会拉高。
+     * 这两个计数同时也是 v9 假环判定的输入（state 里的 loop_frames/loop_fb）。 */
+    if (fresh && s->phase == R_LOOP) {
         int x = s->side < 0 ? f->near_left : f->near_right;
+        int on_line;
+
         if (x < 0) x = s->side < 0 ? f->left : f->right;
-        if (f->tracked && x >= 0 && !f->straight) {
+        on_line = (f->tracked && x >= 0 && !f->straight);
+        if (s->loop_frames < 0xFFFFu) ++s->loop_frames;
+        if (!on_line) {
+            if (s->loop_fb < 0xFFFFu) ++s->loop_fb;
+            if (ev_on && ev.fallback < 0xFFFFu) ++ev.fallback;
+        } else if (ev_on) {
             int e = x - 94 - s->side * ring_params.offset_px;
             if (e < 0) e = -e;
             if ((unsigned)e > ev.err_max) ev.err_max = (uint16_t)e;
-        } else if (ev.fallback < 0xFFFFu) {
-            ++ev.fallback;
         }
     }
 
@@ -276,6 +314,17 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         }
         break;
     case R_LOOP:
+        /* v9 假环判定：环内几乎一直在走"丢线兜底"（开环硬掰），说明根本
+         * 没进环 —— 实车 18s 那次误识别，环内 55 帧里 54 帧都在兜底。
+         * 真环岛会稳定看到内边线（那趟 49 帧里 23 帧兜底 ≈ 47%）。
+         * 只在进环内 notring_ms 之后才判，避免第一个顶点丢线被误杀。 */
+        if (p->notring_pct > 0 && s->loop_frames >= 8 &&
+            elapsed >= (uint32_t)p->notring_ms &&
+            (uint32_t)s->loop_fb * 100u >=
+                (uint32_t)p->notring_pct * (uint32_t)s->loop_frames) {
+            abort_ring(s, now, R_REASON_NOT_RING);
+            break;
+        }
         if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
             abort_ring(s, now, R_REASON_NO_EXIT);
         } else if (fresh && elapsed >= (uint32_t)p->loop_ms) {

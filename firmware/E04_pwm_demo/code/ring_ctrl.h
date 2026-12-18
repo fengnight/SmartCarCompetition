@@ -5,7 +5,10 @@ typedef enum { R_IDLE, R_CONFIRM, R_TURN_IN, R_LOOP, R_EXIT, R_COOLDOWN } ring_p
 typedef enum {
     R_REASON_NONE, R_REASON_DISABLED, R_REASON_NOT_RUNNING, R_REASON_NO_TRACK,
     R_REASON_OPPOSITE, R_REASON_EVIDENCE_GAP, R_REASON_NO_FRAME,
-    R_REASON_NO_INNER_EDGE, R_REASON_TOTAL_TIMEOUT, R_REASON_NO_EXIT
+    R_REASON_NO_INNER_EDGE, R_REASON_TOTAL_TIMEOUT, R_REASON_NO_EXIT,
+    /* v9：进了环内却几乎一直靠"丢线兜底"在开环打角 —— 说明根本没进环，
+     * 是别的道上误识别出来的假环（实车 18s 那次：环内 55 帧里 54 帧在兜底）。 */
+    R_REASON_NOT_RING
 } ring_reason_t;
 typedef struct {
     int en, conf_ms, turn_ms, loop_ms, exit_ms, cool_ms, max_ms, offset_px;
@@ -35,6 +38,19 @@ typedef struct {
      * "车头真的转过去了"。左环要 cam_err > +done_px，右环 < -done_px。
      * 0 = 只要越界过 0 就算（最松）。 */
     float done_px;
+
+    /* ---- v9：入口门可调 + 假环判定 ---- */
+    /* 入口门 bit5：|avr_err| 超过它就判"车没摆正"。原来是写死的 6，
+     * 实车上环岛入口几乎每帧都亮这一位 → 候选出不来。 */
+    float err_max;
+    /* 入口门 bit4：center_end_row 大于等于它就判"中线没顶到远端"。
+     * 原来写死 RING_FAR_ROW=60；数值越大越宽松（允许中线更早断）。 */
+    int   far_row;
+    /* 假环判定：进环内 rnotring_ms 之后开始统计，若"丢线兜底帧"占比 >=
+     * rnotring_pct %，就判"根本没进环"（R_REASON_NOT_RING）直接撤销。
+     * 0 = 关掉这条判定。 */
+    int   notring_pct;
+    int   notring_ms;
 } ring_params_t;
 typedef struct {
     int evidence, tracked, left, right, straight;
@@ -98,9 +114,21 @@ extern int ring_log_total;   /* 本趟一共检测到多少次（含被挤掉的
  * "从起跑算起第几 ms"，这样多个环岛能按出现顺序对上位置。 */
 void ring_log_reset(uint32_t now);
 
+/* ---------------- 入口"近似命中"统计（v9） ----------------
+ * 症状：某个环岛**连候选都没出**，屏幕环岛层里自然一条记录都没有，什么也看不到。
+ * 所以每帧单独记一笔：只要"看出单侧弧(bit6 过) + 主线延续(bit7 过)"，却还有
+ * 1~2 道门没过，就算一次近似命中，并记下是哪几道门挡的。
+ * 屏幕汇总页的 NM 行就是它：先看挡路最多的是哪一位，再去调对应的参数。 */
+extern uint16_t ring_nm_total;      /* 近似命中帧数 */
+extern uint16_t ring_nm_bit[8];     /* 各门"当凶手"的次数，下标 = bit 号 */
+void ring_note_gates(int dbg);      /* camera.c 每帧调，传这一帧的原始门位 */
+
 /* 入口门：中线必须顶到多远的行才算"主线继续向前"。
- * 原来是 45，实车上入口分叉处中线经常断在 50~60 行，导致候选几乎出不来。 */
+ * 原来是 45，实车上入口分叉处中线经常断在 50~60 行，导致候选几乎出不来。
+ * 现在运行期用 ring_params.far_row（屏幕参数 rfar），这里只当默认值。 */
 #define RING_FAR_ROW 60
+/* 入口门 bit5 的默认值（运行期用 ring_params.err_max，屏幕参数 rerr） */
+#define RING_ERR_MAX 6.0f
 
 /* 环内丢内边线时的兜底转角系数：circle_bias = side × rsteer × 这个系数。
  * 六边形顶点压线时线一定会断，0.45 掰不过 60°，提到 0.9。 */
@@ -141,6 +169,8 @@ typedef struct {
     uint16_t loop_seen;       /* 上一次 LOOP 实际待了多少 ms */
     uint8_t  pass_max;        /* 本趟见到过的"连续过门帧数"最大值（P） */
     uint16_t loop_age;        /* 环内已经待了多久（ring_apply 补角用） */
+    uint16_t loop_frames;     /* 环内已统计的帧数（分母） */
+    uint16_t loop_fb;         /* 其中走"丢线兜底"的帧数（分子，假环判定用） */
     uint32_t started, since, last_frame, faults;
 } ring_state_t;
 extern ring_params_t ring_params;

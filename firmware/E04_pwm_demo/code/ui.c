@@ -330,8 +330,23 @@ static void ui_ring_draw(void)
                  (d >> 7) & 1, (d >> 6) & 1, (d >> 5) & 1, (d >> 4) & 1,
                  (d >> 3) & 1, (d >> 2) & 1, (d >> 1) & 1, d & 1);
         screen_line(r++, s_txt);
-        snprintf(s_txt, sizeof(s_txt), "L back U/D pg");
-        screen_line(r++, s_txt);
+        /* NM：近似命中（单侧弧+主线都过了、只差 1~2 道门的帧）。
+         * 后面三个数字是挡路最多的门（bit 号，跟 G 的顺序对应）：
+         *   NM312 450 → 312 次差一点，最多卡在 bit4，其次 bit5、bit0
+         * 某个环岛"连候选都没出"时，先看这一行去调 rerr / rfar。 */
+        {
+            uint16_t n1 = 0, n2 = 0, n3 = 0;
+            int b1 = 0, b2 = 0, b3 = 0, i;
+            for (i = 0; i < 8; i++) {
+                uint16_t v = ring_nm_bit[i];
+                if (v > n1) { n3=n2; b3=b2; n2=n1; b2=b1; n1=v; b1=i; }
+                else if (v > n2) { n3=n2; b3=b2; n2=v; b2=i; }
+                else if (v > n3) { n3=v; b3=i; }
+            }
+            snprintf(s_txt, sizeof(s_txt), "NM%d %d%d%d",
+                     ring_nm_total > 9999u ? 9999 : ring_nm_total, b1, b2, b3);
+            screen_line(r++, s_txt);
+        }
     } else {
         /* ---------- 第 s_rpage 条检测记录 ---------- */
         const ring_event_t *e = &ring_log[s_rpage - 1];
