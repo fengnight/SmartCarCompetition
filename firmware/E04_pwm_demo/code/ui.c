@@ -146,16 +146,16 @@ static void ui_adjust(float d)
            p->name, (int)p->dot, (double)param_store_value(s_sel));
 }
 
-/* ---------------- 长按连发（调参用） ----------------
- * 按键库是"松手触发"，点一下给一次事件；可 rloop 这种 600~2500 的参数
+/* ---------------- 长按连发（选参数 + 调参都用） ----------------
+ * 按键库是"松手触发"，点一下给一次事件；可参数已经 52 个、rloop 这种范围又大，
  * 一下一下点太累。所以另外用 key_SN74_scan() 直接看"现在按着哪个键"：
- *   按着 L/R/A/B 超过 UI_REPEAT_DELAY_MS → 开始自动重复，间隔 UI_REPEAT_MS，
- *   而且越按越快：步长 1×（前 3 次）→ 2× → 4× → 8×。
- *   快速点一下（没到 delay 就松手）还是原来的一步，手感不变。
+ *   · 按着 U/D         → 连续换参数（到头回绕），一口气滑到表尾
+ *   · 按着 L/R/A/B     → 连续调值，间隔 UI_REPEAT_MS，且步长 1×→2×→4×→8× 自动放大
+ *   只有按超过 UI_REPEAT_DELAY_MS 才算长按；快速点一下还是原来的一步，手感不变。
  * 松手时按键库还会补一个事件，用 s_rep_suppress 吃掉，避免多走一步。 */
 static uint8_t  s_rep_key;      /* 正在连发的键（0 = 没有） */
 static uint32_t s_rep_next;     /* 下一次重复的时刻 */
-static int      s_rep_cnt;      /* 已经重复过几次（用来放大步长） */
+static int      s_rep_cnt;      /* 已经重复过几次（调值用来放大步长） */
 static uint8_t  s_rep_suppress; /* 这次连发结束后要吃掉"松手"事件 */
 
 static void ui_repeat_tick(uint32_t now)
@@ -164,7 +164,8 @@ static void ui_repeat_tick(uint32_t now)
     const param_desc_t *p;
     float step, mult, d;
 
-    if (k != KEY_L && k != KEY_R && k != KEY_A && k != KEY_B) {
+    if (k != KEY_L && k != KEY_R && k != KEY_A && k != KEY_B &&
+        k != KEY_U && k != KEY_D) {
         s_rep_key = 0;
         return;
     }
@@ -177,6 +178,17 @@ static void ui_repeat_tick(uint32_t now)
     if ((int32_t)(now - s_rep_next) < 0) return;
     s_rep_next = now + UI_REPEAT_MS;
 
+    /* ---- U/D：连续换参数（到头回绕，52 个参数也不用点 50 下）---- */
+    if (k == KEY_U || k == KEY_D) {
+        s_menu = 0;                       /* 从"环岛入口行"直接落回参数表 */
+        s_sel = (uint8_t)((k == KEY_U) ? ((s_sel + N_PARAM - 1) % N_PARAM)
+                                      : ((s_sel + 1) % N_PARAM));
+        s_rep_suppress = k;
+        s_dirty = 1;
+        return;
+    }
+
+    /* ---- L/R/A/B：连续调值，越按越大步 ---- */
     p = param_store_at(s_sel);
     if (!p) return;
     step = (k == KEY_A || k == KEY_B) ? p->step_hi : p->step_lo;
