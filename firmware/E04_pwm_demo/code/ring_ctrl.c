@@ -9,6 +9,8 @@ ring_params_t ring_params = {
     /* v7 默认值 = 老行为：单帧就能当候选、环内不额外补角。
      * 先在屏幕上把数据看出来，再决定要不要动这两个。 */
     .entry_n = 1, .apex_ms = 0, .apex_k = 0.0f,
+    /* v8：打角收手判据（默认即新行为，因为它治的正是实车那个 150ms 卡死） */
+    .turn_min_ms = RING_TURN_MIN_MS, .done_px = 45.0f,
 };
 ring_frame_t ring_frame;
 volatile int ring_mode;
@@ -134,11 +136,9 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     const ring_params_t *p = &ring_params;
     uint32_t elapsed = now - s->since;
     int side = f->tracked ? f->evidence : 0;
-    /* 入环完成判定用近处边线：打角时远端那一行经常是空的（转得越大越空）。
-     * 环内/出环判定仍用远端：内边线在远端消失才算到出口。 */
+    /* 环内/出环判定用远端那一行：内边线在远端消失才算到出口。
+     * （v8 起打角相不再看"近处有没有边线"，只认 cam_err 有没有被甩过去） */
     int far_edge = s->side < 0 ? f->left : f->right;
-    int edge = s->side < 0 ? f->near_left : f->near_right;
-    if (edge < 0) edge = far_edge;
     if (!enabled || !p->en) {
         if (ev_on) {            /* 跑着跑着被停车：把这一条也记下来 */
             ev_tend = now;
@@ -250,18 +250,28 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     case R_TURN_IN:
         if (fresh) {
             if (f->tracked) s->seen = 1;   /* 这一相里到底有没有看见过线 */
-            if (f->tracked && edge >= 0 && !f->straight) ++s->hits;
+            /* v8：收手看"打角有没有把主线甩到另一侧"，不再看"近处有没有边线"。
+             * 老判据 (edge>=0 && !straight) 在环岛入口恒成立（near_left/right 本来
+             * 就是外线、straight 在入口也不成立），于是打角永远卡在最短时间 150ms，
+             * 车头只偏十几度就"收手"，然后被 PD 拉直开过去 —— 实车 277/278 帧
+             * 的 T=150 就是这么来的。
+             * 左环打左角时主线在画面里往右跑(cam_err 变正)，右环相反。 */
+            int done = 0;
+            if (f->tracked) {
+                done = (s->side < 0) ? (f->cam_err >  ring_params.done_px)
+                                     : (f->cam_err < -ring_params.done_px);
+            }
+            if (done) ++s->hits;
             else s->hits = 0;
         }
-        /* 几何收尾：连续 2 帧接住内边线就提前进环，turn_ms 只当上限。
-         * 左右两个入口需要的打角时长本来就不一样，固定时长只能顾一边。
-         * 最短时间 RING_TURN_MIN_MS 防止刚起步偶然看到内边线就收手。 */
-        if (s->hits >= 2 && elapsed >= RING_TURN_MIN_MS) {
+        /* 连续 2 帧"已经转过去"且到了最短时间 → 提前进环；
+         * 否则最多打到 rturn —— 这时不能再靠"近处有边线"提前收手。 */
+        if (s->hits >= 2 && elapsed >= (uint32_t)p->turn_min_ms) {
             enter(s, R_LOOP, now);
         } else if (elapsed >= (uint32_t)p->turn_ms) {
             /* 到了上限：这一相里见过线也认，别因为末尾丢两帧就判失败
              * （reason 7 撤销后 PD 立刻抢方向，车就来回甩）。 */
-            if (s->hits >= 2 || s->seen) enter(s, R_LOOP, now);
+            if (s->seen) enter(s, R_LOOP, now);
             else abort_ring(s, now, R_REASON_NO_INNER_EDGE);
         }
         break;

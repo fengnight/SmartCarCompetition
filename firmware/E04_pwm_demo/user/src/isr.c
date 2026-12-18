@@ -5,6 +5,7 @@
 #include "zf_common_headfile.h"
 #include "config.h"
 #include "app.h"
+#include "bsp_beep.h"
 
 void mt9v03x_dvp_handler(void);
 
@@ -14,6 +15,7 @@ void DVP_IRQHandler(void)    __attribute__((interrupt()));
 void UART5_IRQHandler(void)  __attribute__((interrupt()));
 void USART3_IRQHandler(void) __attribute__((interrupt()));
 void TIM6_IRQHandler(void)   __attribute__((interrupt()));
+void TIM2_IRQHandler(void)   __attribute__((interrupt()));
 
 void NMI_Handler(void)
 {
@@ -62,5 +64,18 @@ void TIM6_IRQHandler(void)
     {
         app_tick();
         TIM_ClearITPendingBit(TIM6, TIM_IT_Update);
+    }
+}
+
+/* 蜂鸣器软方波的时基（config.h 的 BEEP_TONE_PIT，默认 TIM2）。
+ * A8 没有可用的硬件 PWM（唯一映射 TIM1_CH1 和右电机同通道），
+ * 所以用这个定时器每半个周期（2.7kHz → 185us）进一次中断翻电平。
+ * 不响的时候函数体第一句就返回，代价只有一次中断进出。 */
+void TIM2_IRQHandler(void)
+{
+    if (TIM_GetITStatus(TIM2, TIM_IT_Update) != RESET)
+    {
+        bsp_beep_pit();
+        TIM_ClearITPendingBit(TIM2, TIM_IT_Update);
     }
 }

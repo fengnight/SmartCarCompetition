@@ -184,13 +184,11 @@ void app_tick(void)
 {
     /* 按键模块是按 1ms 写的，这里把 5ms 节拍拆成 5 次调用，
      * 让它保持原来的 20ms 采样/去抖节奏，手感不变。
-     * 同一个 1ms 节拍顺便给蜂鸣器翻方波（无源蜂鸣器只认方波，
-     * A8 出不了硬件 PWM，见 config.h）。 */
+     * （蜂鸣器的方波不走这里 —— 见 bsp_beep.c 的 BEEP_TONE_PIT 说明） */
     {
         int i;
         for (i = 0; i < CONTROL_PERIOD_MS; i++) {
             key_tick();
-            bsp_beep_tone_tick();
         }
     }
     s_ms += CONTROL_PERIOD_MS;

@@ -27,6 +27,14 @@ typedef struct {
      * 0 = 关。第一个顶点"转不过去"时先动它，不动全局 kp/diff。 */
     int   apex_ms;
     float apex_k;
+
+    /* ---- v8：打角收手判据（治"打角永远只有 150ms、一点都不转"）---- */
+    /* 最短打角时间(ms)。原来写死 150，实车每次都是 150 就收手。 */
+    int   turn_min_ms;
+    /* 收手门槛(px)：打角方向必须把主线甩到另一侧、且 cam_err 越过这个量才算
+     * "车头真的转过去了"。左环要 cam_err > +done_px，右环 < -done_px。
+     * 0 = 只要越界过 0 就算（最松）。 */
+    float done_px;
 } ring_params_t;
 typedef struct {
     int evidence, tracked, left, right, straight;
@@ -101,9 +109,11 @@ void ring_log_reset(uint32_t now);
 /* 出环默认方向修正：负号 = 与绕环方向相反（往出口那边掰） */
 #define RING_EXIT_K (-0.6f)
 
-/* 打角最短时间：到点前不允许"几何收尾"提前进入环内，
- * 防止刚起步就偶然看到内边线、结果转角不够冲出去。 */
-#define RING_TURN_MIN_MS 150
+/* 打角最短时间（默认值；运行期用 ring_params.turn_min_ms，屏幕上叫 rtmin）：
+ * 到点前不允许"几何收尾"提前进入环内，
+ * 防止刚起步就偶然看到内边线、结果转角不够冲出去。
+ * 原来写死 150，实车上每次都卡在 150 就收手 → 车头只偏十几度，进不去。 */
+#define RING_TURN_MIN_MS 250
 
 /* 入口门位：bit0..bit7 分别对应下面 8 道判定，1 = 这道门没过。
  * 没有串口时用屏幕显示，用来判断到底卡在哪一道。 */

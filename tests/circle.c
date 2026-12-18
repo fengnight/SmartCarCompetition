@@ -6,8 +6,11 @@
 static void exercise(int side, uint32_t start)
 {
     ring_state_t s = {0};
+    /* cam_err 给成"打角已经把主线甩到另一侧"的值（左环 → 正，右环 → 负），
+     * 这样走的是 v8 的正常收手分支，而不是 rturn 兜底 */
     ring_frame_t frame = {.evidence=side,.tracked=2,.left=70,.right=118,
-                          .near_left=70,.near_right=118};
+                          .near_left=70,.near_right=118,
+                          .cam_err = -60.0f * (float)side};
     control_state_t st;
     int saw_turn=0, saw_loop=0, saw_exit=0, saw_cool=0;
     control_init(&st);
@@ -161,7 +164,8 @@ int main(void)
         ring_state_t s3={0};
         ring_frame_t f3={.evidence=-1,.tracked=2,.left=70,.right=118,
                          .near_left=70,.near_right=118,.dbg=0x50,
-                         .gate_pass=3,.lane=LANE_LEFT_TURN};
+                         .gate_pass=3,.lane=LANE_LEFT_TURN,
+                         .cam_err=60.0f};     /* 左环：已经甩过去 > rdone */
         ring_log_reset(5000);
         assert(ring_log_n==0 && ring_log_total==0);
         ring_tick(&s3,5000,1,1,&f3);           /* 候选 */
@@ -188,6 +192,7 @@ int main(void)
         assert(ring_log[0].ev_frames>=2);            /* 候选帧（含锁存） */
         assert(ring_log[0].reason==R_REASON_NONE);   /* 正常走完，不是撤销 */
         assert(s3.turn_seen==ring_log[0].t_turn && s3.loop_seen==ring_log[0].t_loop);
+        assert(ring_log[0].t_turn >= (uint16_t)ring_params.turn_min_ms);
         /* v7 诊断字段：误触发看 P/LS，第一个顶点看 B/EM/TS */
         assert(ring_log[0].pass_max==3);             /* 连续过门帧数 */
         assert(ring_log[0].lane==LANE_LEFT_TURN);    /* 触发那一帧的路段 */
@@ -213,6 +218,53 @@ int main(void)
         assert(s4.phase==R_CONFIRM);
         assert(s4.pass_max==3);                      /* P 记到了连续 3 帧 */
         ring_params.entry_n = 1;
+    }
+
+    /* v8：打角收手判据 —— 老代码在入口恒成立"接住内边线"，实车每次都是
+     * 150ms 就收手（屏幕上 T150），车头只偏十几度，进不去环。 */
+    ring_params.turn_min_ms = 250;
+    ring_params.turn_ms     = 400;
+    ring_params.done_px     = 45.0f;
+    {
+        /* ① 线一直在、但 cam_err 没被甩过去：必须打满 rturn(400ms) 才进环内 */
+        ring_state_t s5={0};
+        ring_frame_t f5={.evidence=-1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118};   /* cam_err = 0 */
+        int t5;
+        ring_tick(&s5,0,1,1,&f5);
+        ring_tick(&s5,100,1,1,&f5);
+        assert(s5.phase==R_TURN_IN);
+        for (t5=120; t5<700 && s5.phase==R_TURN_IN; t5+=20)
+            ring_tick(&s5,(uint32_t)t5,1,1,&f5);
+        assert(s5.phase==R_LOOP);
+        assert(s5.turn_seen>=350 && s5.turn_seen<=450);   /* ≈400ms，不再是 150 */
+    }
+    {
+        /* ② cam_err 翻过 rdone：可以提前收手，但不早于 rtmin(250ms) */
+        ring_state_t s6={0};
+        ring_frame_t f6={.evidence=-1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118,.cam_err=60.0f};
+        int t6;
+        ring_tick(&s6,0,1,1,&f6);
+        ring_tick(&s6,100,1,1,&f6);
+        assert(s6.phase==R_TURN_IN);
+        for (t6=120; t6<600 && s6.phase==R_TURN_IN; t6+=20)
+            ring_tick(&s6,(uint32_t)t6,1,1,&f6);
+        assert(s6.phase==R_LOOP);
+        assert(s6.turn_seen>=250 && s6.turn_seen<350);    /* ≈260ms */
+    }
+    {
+        /* ③ 右环：cam_err 必须是负方向才算转过去（符号不能反） */
+        ring_state_t s7={0};
+        ring_frame_t f7={.evidence=1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118,.cam_err=60.0f}; /* 正 → 对右环是错方向 */
+        int t7;
+        ring_tick(&s7,0,1,1,&f7);
+        ring_tick(&s7,100,1,1,&f7);
+        assert(s7.phase==R_TURN_IN);
+        for (t7=120; t7<700 && s7.phase==R_TURN_IN; t7+=20)
+            ring_tick(&s7,(uint32_t)t7,1,1,&f7);
+        assert(s7.turn_seen>=350);                        /* 走 rturn 兜底 */
     }
     return 0;
 }

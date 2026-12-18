@@ -68,6 +68,9 @@ static const param_desc_t s_desc[] = {
     { "rentryn", &ring_params.entry_n, 1, 1.0f, 1.0f, 5.0f, 1.0f, 1.0f, 0 },
     { "rapexms", &ring_params.apex_ms, 1, 0.0f, 0.0f, 1500.0f, 50.0f, 200.0f, 0 },
     { "rapexk", &ring_params.apex_k, 0, 0.00f, 0.00f, 1.50f, 0.05f, 0.20f, 2 },
+    /* v8：打角收手判据。rtmin 抬到 250，rdone 要求"主线被甩过去 45px" */
+    { "rtmin", &ring_params.turn_min_ms, 1, 250.0f, 150.0f, 600.0f, 10.0f, 50.0f, 0 },
+    { "rdone", &ring_params.done_px, 0, 45.0f, 0.0f, 90.0f, 1.0f, 5.0f, 1 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -80,7 +83,7 @@ static const param_desc_t s_desc[] = {
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      7u
+#define PS_VERSION      8u
 #define PS_MAX          48
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
@@ -279,7 +282,7 @@ int param_store_load(void)
             uint16 crc, tail;
         } old_record_t;
         const old_record_t *old = (const old_record_t *)PS_PAGE_ADDR;
-        if (old->count != PS_N - 17 || old->count > 24) return -3;
+        if (old->count != PS_N - 19 || old->count > 24) return -3;
         if (old->tail != 0xA55Au) return -4;
         if (old->crc != ps_crc16((const uint8 *)old, offsetof(old_record_t, crc))) return -5;
         for (i = 0; i < old->count; ++i) ps_put(i, old->val[i]);
@@ -290,11 +293,11 @@ int param_store_load(void)
     }
     if (p->version < 3u || p->version > PS_VERSION) return -2;   /* 认不出的记录 */
     {
-        /* 每个版本比当前少几个参数：v3 少 9（v4 加 4、v5 加 rloopk、v6 加 rexitk、
-         * v7 加 rentryn/rapexms/rapexk），v4 少 5，v5 少 4，v6 少 3，v7 = 当前。
-         * 只读已有的前 count 个，缺的取编译默认值，
+        /* 每个版本比当前少几个参数：v3 少 11（v4 加 4、v5 加 rloopk、v6 加 rexitk、
+         * v7 加 rentryn/rapexms/rapexk、v8 加 rtmin/rdone），v4 少 7，v5 少 6，
+         * v6 少 5，v7 少 2，v8 = 当前。只读已有的前 count 个，缺的取编译默认值，
          * 这样烧新固件不会把车上已经调好的参数冲掉。 */
-        static const int miss[8] = { 0, 0, 0, 9, 5, 4, 3, 0 };
+        static const int miss[9] = { 0, 0, 0, 11, 7, 6, 5, 2, 0 };
         int expect = PS_N - miss[p->version];
         if ((int)p->count != expect || p->count > PS_MAX) return -3;
     }

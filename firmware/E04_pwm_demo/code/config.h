@@ -114,8 +114,10 @@
  *
  * 【两种驱动方式】
  *   · 无源蜂鸣器（2.7k 那种，只认方波）：BEEP_SOFT_TONE = 1
- *     软件方波：5ms 中断里那段"拆成 5 次 key_tick()"的 1ms 节拍顺手翻一次电平，
- *     约 500Hz。别嫌它频率低 —— 无源蜂鸣器 500Hz 一样响，只是没 2.7k 那么尖。
+ *     软件方波：借一个空闲定时器当"半个周期的时基"，在它的中断里翻电平。
+ *     **不要**再用"5ms 里连调 5 次"当 1ms 节拍 —— 那 5 次是背靠背执行的，
+ *     实际翻转间隔等于 key_tick() 的执行时间（几十 us → 几十 kHz），蜂鸣器
+ *     根本不动。症状就是：上电自检（真 1ms 延时）能响，跑起来进/出环不响。
  *   · 有源蜂鸣器（给电平就响）：BEEP_SOFT_TONE = 0，纯电平；
  *     低电平响就把 BEEP_ACTIVE_HIGH 改 0。
  *   · 没装蜂鸣器：BEEP_ENABLE = 0，整个模块变空操作。
@@ -128,7 +130,8 @@
 #define BEEP_SOFT_TONE      1                       /* 1=GPIO 软件方波(无源) 0=纯电平(有源) */
 #define BEEP_GPIO_PIN       A8                      /* 实车蜂鸣器接在 A8 */
 #define BEEP_PWM_PIN        TIM8_PWM_MAP1_CH4_C13   /* 仅在换到别的 PWM 口时才用得到 */
-#define BEEP_FREQ           2700                    /* 仅 PWM 模式用；软方波约 500Hz */
+#define BEEP_FREQ           2700                    /* 方波频率(Hz)：无源蜂鸣器谐振点 */
+#define BEEP_TONE_PIT       TIM2_PIT                /* 软方波的时基定时器（TIM2 本车空着） */
 #define BEEP_ACTIVE_HIGH    1                       /* 1=高电平响；模块低电平响就改 0 */
 #define BEEP_BOOT_MS        70      /* 上电自检：响几声、每声多久(ms)；0=不自检 */
 #define BEEP_MS             80      /* 进环：响多久(ms) */

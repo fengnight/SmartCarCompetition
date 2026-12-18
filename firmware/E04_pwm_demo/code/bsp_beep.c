@@ -81,6 +81,14 @@ void bsp_beep_init(void)
 #else
     /* 没装蜂鸣器：整个模块空操作 */
 #endif
+
+#if BEEP_ENABLE && BEEP_SOFT_TONE && (BEEP_USE_PWM == 0)
+    /* 软件方波的时基：半周期进一次中断翻电平。
+     * 500000 / Hz = 半周期(us)，2.7kHz → 185us。
+     * 为什么不用"5ms 里连调 5 次"：那 5 次是背靠背的，实际频率几十 kHz，
+     * 蜂鸣器不动；上电自检用的是真延时，所以"上电能响、跑起来不响"。 */
+    pit_us_init(BEEP_TONE_PIT, (uint32)(500000u / BEEP_FREQ));
+#endif
 }
 
 void bsp_beep_start(int ms)
@@ -115,9 +123,15 @@ void bsp_beep_tick(void)
 }
 
 /* 1ms 节拍里调（app_tick 里那段拆成 5 次 key_tick() 的循环）。
- * 无源蜂鸣器要的就是这个：电平每 1ms 翻一次 = 约 500Hz 方波。
- * 有源蜂鸣器 / PWM 模式下这里是空函数。 */
+ * 注意：这里**不能**用来产生方波 —— 那 5 次是背靠背执行的，翻转间隔等于
+ * key_tick() 的执行时间（几十 us），频率跑到几十 kHz，蜂鸣器不响。
+ * 真正的方波时基是 BEEP_TONE_PIT（见 bsp_beep_pit）。 */
 void bsp_beep_tone_tick(void)
+{
+}
+
+/* 软件方波：由 BEEP_TONE_PIT 的定时器中断按半个周期调用一次 */
+void bsp_beep_pit(void)
 {
 #if BEEP_ENABLE && BEEP_SOFT_TONE && (BEEP_USE_PWM == 0)
     if (s_left_ms <= 0) return;
