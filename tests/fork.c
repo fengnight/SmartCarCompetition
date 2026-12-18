@@ -5,12 +5,12 @@
 
 /* Approximate white stripe extents from the two 94x60 screenshots mapped to
  * 188x120. These test geometry, not exposure, camera calibration or timing. */
-static const int entry[16][4]={
+static const int entry[20][4]={
  {95,106},{97,108},{97,108},{99,116},{99,118},{93,106,113,126},
  {89,102,121,134},{85,100,125,144},{83,96,131,148},{79,92,139,156},
  {75,90,143,166},{73,86,151,170},{67,84,161,182},{63,80,167,187},
  {59,78,175,187},{55,74,181,187}};
-static const int exit_rows[16][4]={
+static const int exit_rows[20][4]={
  {97,106},{97,108},{97,108},{101,112},{101,112,165,182},{103,114,153,180},
  {105,116,145,170},{107,118,133,158},{109,152},{111,140},{109,132},
  {109,124},{103,122},{101,120},{97,118},{95,114}};
@@ -38,16 +38,50 @@ static void step(fork_frame_t f,int evidence)
     elements_tick(&ring,&state,tick,1,1,&r);
     if (state.phase!=F_IDLE) assert(ring.phase==R_IDLE);
 }
+/* Approximate stripe centres from 94x60 IPM screenshots 339,366,444,455.
+ * These are geometry fixtures, not raw sensor frames. */
+static const fork_row_t captures[4][POLYGON_ROWS]={
+    {{97,143},{98,140},{98,136},{99,133},{99,130},{101,127},{101,123},{102,120},{110,-1},{109,-1},{108,-1},{106,-1},{106,-1},{108,-1},{113,-1},{114,-1},{117,-1},{119,-1},{110,132},{110,136}},
+    {{101,127},{101,125},{101,122},{103,118},{110,-1},{109,-1},{108,-1},{110,-1},{113,-1},{116,-1},{120,-1},{113,133},{114,138},{115,144},{116,150},{117,158},{118,161},{120,166},{120,174},{121,177}},
+    {{72,104},{75,105},{83,106},{88,107},{93,107},{104,-1},{106,-1},{111,-1},{112,-1},{112,-1},{110,-1},{110,-1},{110,-1},{99,121},{96,123},{94,125},{91,126},{87,127},{85,129},{84,131}},
+    {{60,103},{65,104},{70,105},{75,106},{81,107},{86,107},{92,110},{103,-1},{104,-1},{109,-1},{114,-1},{115,-1},{114,-1},{115,-1},{114,-1},{113,-1},{114,-1},{102,126},{100,126},{99,127}}
+};
+static void capture_test(void)
+{
+    for(int n=0;n<4;++n) {
+        int side=n<2 ? 1 : -1;
+        fork_frame_t f=fork_geometry(captures[n],captures[n][0].left);
+        fprintf(stderr,"IPM %d side %d branch %d road %d\n",n,f.hex_entry,f.branch_x,f.road_x);
+        assert(f.hex_entry==side && (f.branch_x-f.road_x)*side>0);
+        step(f,0);
+        step(f,0);
+        assert(ring.phase==R_TURN_IN && ring.side==side);
+        control_input_t in={.valid=1};
+        ring_apply(&in,&ring,&(ring_frame_t){0});
+        assert(in.cam_err*side>0 && in.circle_bias==0);
+        for(int i=0;i<60;++i) step((fork_frame_t){.clear=1},0);
+        assert(ring.phase==R_LOOP);
+        fork_frame_t leave={.hex_exit=-side,.road_x=94+side*15};
+        for(int i=0;i<5;++i) step(leave,0);
+        assert(ring.phase==R_LOOP && !ring.target_x);
+        leave.hex_exit=side;
+        for(int i=0;i<4;++i) step(leave,0);
+        assert(ring.phase==R_EXIT && ring.target_x==leave.road_x);
+        elements_tick(&ring,&state,tick,0,1,&(ring_frame_t){0});
+        assert(ring.phase==R_IDLE);
+    }
+    puts("Four IPM geometry cases passed");
+}
 static void polygon_test(void)
 {
-    fork_row_t rows[FORK_ROWS];
-    for (int i=0;i<FORK_ROWS;++i)
+    fork_row_t rows[POLYGON_ROWS];
+    for (int i=0;i<POLYGON_ROWS;++i)
         rows[i]=(fork_row_t){94,i==5 ? -1 : 94+7*fork_abs(i-5)+6};
     fork_frame_t enter=fork_geometry(rows,94), line={.clear=1};
     assert(enter.hex_entry && !enter.hex_exit && enter.branch_x>110);
     for (int i=0;i<5;++i) rows[i].right=-1;
     assert(!fork_geometry(rows,94).hex_entry);
-    for (int i=6;i<FORK_ROWS;++i) rows[i].left+=3*(i-5);
+    for (int i=6;i<POLYGON_ROWS;++i) rows[i].left+=3*(i-5);
     fork_frame_t leave=fork_geometry(rows,94);
     assert(!leave.hex_entry && leave.hex_exit && leave.road_x<leave.branch_x);
     for (int enabled=0;enabled<=1;++enabled) {
@@ -89,13 +123,14 @@ static void polygon_test(void)
 }
 int main(void)
 {
+    capture_test();
     polygon_test();
     tick=0xffffff80u;
     fork_frame_t line={.clear=1};
-    fork_row_t straight[FORK_ROWS];
-    for(int i=0;i<FORK_ROWS;++i) straight[i]=(fork_row_t){94,-1};
+    fork_row_t straight[POLYGON_ROWS];
+    for(int i=0;i<POLYGON_ROWS;++i) straight[i]=(fork_row_t){94,-1};
     assert(fork_geometry(straight,94).clear);
-    for(int i=5;i<FORK_ROWS;++i) straight[i].right=108+5*(i-5);
+    for(int i=5;i<POLYGON_ROWS;++i) straight[i].right=108+5*(i-5);
     assert(!fork_geometry(straight,94).entry); /* straight stem plus one spur */
     for (int pass=0; pass<2; ++pass) {
         mirror=pass;
@@ -104,6 +139,7 @@ int main(void)
         image=exit_rows;
         fork_frame_t m=fork_scan(94);
         assert(e.entry && !e.merge && m.merge && !m.entry);
+        assert(!e.hex_entry && !m.hex_entry);
         for (int i=0;i<3;++i) step(e,1);
         assert(state.phase==F_SELECT && state.side==(pass?1:-1));
         control_input_t in={.valid=1};

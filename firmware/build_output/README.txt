@@ -8,7 +8,7 @@ build.log          编译日志（FLASH/RAM 占用）
 
 编译环境：MounRiver Studio 2 自带 RISC-V GCC 8.2.0
 编译结果：0 warning / 0 error
-          FLASH 144,964 B / 256 KB (55.30%)
+          FLASH 145,404 B / 256 KB (55.47%)
           RAM   43,396 B / 63 KB  (67.27%)
 
 注意：

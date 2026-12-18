@@ -222,13 +222,24 @@ void ring_log_assist(float correction)
 
 /* Only junctions override the normal line target. A stable single stripe
  * separates entry from exit so a lingering vertex cannot end the lap. */
+/* Near a displaced junction even the left arm may be right of image
+ * centre. Give the selected arm a minimum lead based on separation. */
+static int branch_target(const fork_frame_t *v, int side)
+{
+    int separation = side * (v->branch_x - v->road_x);
+    if (separation <= 0) return 0;
+    int lead = separation / 2;
+    if (lead > 18) lead = 18;
+    return side * (v->branch_x - 94) < lead ? 94 + side * lead : v->branch_x;
+}
+
 static void polygon_tick(ring_state_t *s, uint32_t now, const fork_frame_t *v)
 {
     const ring_params_t *p = &ring_params;
     s->target_x = 0;
     switch (s->phase) {
     case R_CONFIRM:
-        if (!v->hex_entry) {
+        if (v->hex_entry != s->side) {
             s->reason = R_REASON_EVIDENCE_GAP;
             ev.reason = (uint8_t)s->reason;
             ev_tend = now;
@@ -238,11 +249,11 @@ static void polygon_tick(ring_state_t *s, uint32_t now, const fork_frame_t *v)
             ev.reason = R_REASON_NONE;
             ev.t_conf = ms_clamp(now - ev_t0);
             enter(s, R_TURN_IN, now);
-            s->target_x = v->branch_x;
+            s->target_x = branch_target(v, s->side);
         }
         break;
     case R_TURN_IN:
-        s->target_x = v->branch_x;
+        s->target_x = branch_target(v, s->side);
         s->hits = v->clear ? s->hits+1 : 0;
         if (s->hits >= 3) enter(s, R_LOOP, now);
         else if (s->age >= (uint32_t)p->turn_ms)
@@ -251,7 +262,7 @@ static void polygon_tick(ring_state_t *s, uint32_t now, const fork_frame_t *v)
     case R_LOOP:
         ++s->loop_frames;
         ev.frames = s->loop_frames;
-        if (s->age >= (uint32_t)p->exit_min_ms && v->hex_exit) {
+        if (s->age >= (uint32_t)p->exit_min_ms && v->hex_exit == s->side) {
             s->target_x = v->road_x;
             ++s->hits;
             ev.exit_hits = (uint8_t)s->hits;
@@ -259,7 +270,7 @@ static void polygon_tick(ring_state_t *s, uint32_t now, const fork_frame_t *v)
         } else s->hits = 0;
         break;
     case R_EXIT:
-        s->target_x = v->road_x;
+        s->target_x = v->hex_exit == -s->side ? 0 : v->road_x;
         s->hits = v->clear ? s->hits+1 : 0;
         if (s->hits >= 3) enter(s, R_COOLDOWN, now);
         else if (s->age >= 600u) abort_ring(s, now, R_REASON_NO_TRACK);
@@ -272,8 +283,8 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
 {
     const ring_params_t *p = &ring_params;
     uint32_t elapsed = now - s->since;
-    int polygon = f->tracked && f->fork.hex_entry;
-    int side = polygon ? 1 : (f->tracked ? f->evidence : 0);
+    int polygon = f->tracked ? f->fork.hex_entry : 0;
+    int side = polygon ? polygon : (f->tracked ? f->evidence : 0);
     s->age = elapsed;
     if (!enabled || !p->en) {
         if (ev_on) {            /* 跑着跑着被停车：把这一条也记下来 */
@@ -316,9 +327,9 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     if (fresh && f->gate_pass > (int)s->pass_max) s->pass_max = (uint8_t)f->gate_pass;
 
     if (fresh && polygon && !s->polygon && !s->blocked && s->phase <= R_CONFIRM) {
-        ev_begin(now, 1, f->lane);
+        ev_begin(now, polygon, f->lane);
         s->polygon = 1;
-        s->side = 1;
+        s->side = polygon;
         s->started = now;
         s->reason = R_REASON_NONE;
         enter(s, R_CONFIRM, now);
