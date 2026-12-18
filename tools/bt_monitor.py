@@ -51,7 +51,33 @@ def lane_name_color(v):
     if 0 <= v < len(LANE_NAMES):
         return LANE_NAMES[v], LANE_COLORS[v]
     return "未知(%d)" % v, LANE_COLORS[-1]
-MODE_NAMES = ["停车", "只视觉", "左轮", "右轮", "双轮", "闭环"]
+MODE_NAMES = ["停车", "只视觉", "左轮", "右轮", "双轮", "闭环", "遥控"]
+
+RING_PHASES = ["待机", "确认", "入环", "环内", "出环", "冷却"]
+RING_REASONS = ("", "已关闭", "待闭环", "丢跟踪点", "方向冲突",
+                "证据中断", "断帧", "未找到内边线", "总超时", "未找到出口")
+
+
+def ring_badge(phase, side, evid, held_ms):
+    """环岛标签 → (文字, 颜色, 是否显示)。
+
+    phase>0 用控制状态（闭环/环岛流程里的权威状态）；
+    phase==0 时用视觉证据 ring_evid：遥控时控制状态机不跑，但视觉照常给证据，
+    持续 300ms 以上就按“识别到”显示，避免单帧抖动。
+    """
+    if phase:
+        side_txt = {-1: "左", 1: "右"}.get(side, "?")
+        name = RING_PHASES[phase % 6]
+        color = {"确认": ACC, "入环": GREEN, "环内": GREEN,
+                 "出环": AMBER, "冷却": MUTED}.get(name, ACC)
+        return "环岛 %s · %s" % (side_txt, name), color, True
+    if evid:
+        side_txt = "左" if evid < 0 else "右"
+        if held_ms >= 300:
+            return "环岛 %s · 识别到" % side_txt, GREEN, True
+        return "环岛 %s · 检测中" % side_txt, AMBER, True
+    return "", MUTED, False
+
 
 # 数值帧 56 字节
 TELEM_FMT = "<IIHH" + "8f" + "hh" + "8B"
@@ -893,6 +919,10 @@ function show(k){
   i = k;
   var f = F[i];
   document.getElementById('v').src = f.file;
+  var ring = '';
+  if (f.ring_state > 0) ring = '相位 ' + f.ring_state + ' / ' + (f.ring_side < 0 ? '左' : f.ring_side > 0 ? '右' : '?');
+  else if (f.ring_evid) ring = (f.ring_evid < 0 ? '检测到左环岛' : '检测到右环岛');
+  else ring = '无候选';
   document.getElementById('info').innerHTML =
     '帧 ' + (i+1) + ' / ' + F.length + '<br>' +
     't = ' + f.t_ms + ' ms<br>' +
@@ -902,6 +932,7 @@ function show(k){
     'speed = ' + f.speed + '<br>' +
     'duty = ' + f.duty_l + ' / ' + f.duty_r + '<br>' +
     'lane = ' + f.lane + '   lost = ' + f.lost + '<br>' +
+    '环岛 = ' + ring + '<br>' +
     'fps = ' + f.fps;
   document.getElementById('s').value = i;
 }
@@ -989,7 +1020,8 @@ class Recorder:
             return
         row = {"file": name}
         for k in ("t_ms", "err", "err_f", "steer", "speed", "lane",
-                  "lost", "valid", "duty_l", "duty_r", "fps"):
+                  "lost", "valid", "duty_l", "duty_r", "fps",
+                  "ring_state", "ring_side", "ring_evid"):
             row[k] = (t or {}).get(k, "")
         self.rows.append(row)
         self.n += 1
@@ -1026,6 +1058,8 @@ class Recorder:
         self.dur = max(0.0, self.t_end - self.t0)
         try:
             self.ev("结束记录，共 %d 帧，用时 %.1f 秒" % (self.n, self.dur))
+            if not self.params:
+                self.ev("发车参数没存上（没收到完整参数表），params_start.csv 不会生成")
             try:
                 self._fh.close()
             except Exception:
@@ -1043,6 +1077,8 @@ class Recorder:
                            "seconds": round(self.dur, 1),
                            "frames": self.n,
                            "stop_reason": self.stop_reason,
+                           "params_ok": bool(self.params),
+                           "params_count": len(self.params),
                            "params": {it["name"]: it["val"] for it in self.params}},
                           f, ensure_ascii=False, indent=1)
         except Exception as e:
@@ -1276,6 +1312,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         "param_rebuild_fn": None, "param_rebuild": False, "param_msg_lbl": None,
         "param_lbls": {}, "param_ask_t": 0.0, "param_read_tries": 0,
         "rc_mode": False, "n_param_tx": 0,
+        "ring_evid_side": 0, "ring_evid_since": 0, "ring_evid_t": -1,
+        "ring_show_until": 0.0, "ring_badge": ("", MUTED, False),
+        "lane_tag": None,
         "img_ms": [], "errors": [],
     }
     pm = ui["params"]
@@ -1371,6 +1410,10 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             data = ch.encode("ascii", "ignore")
         else:
             data = bytes(ch)
+        # 调参命令行（? / P / S / L / R）必须换行结尾，固件要等到 \r\n 才执行。
+        # 这里统一兜底补换行：以前开录时只发了一个 "?"，车端永远不回参数表。
+        if data[:1] in (b"?", b"P", b"S", b"L", b"R") and not data.endswith((b"\n", b"\r")):
+            data += b"\n"
         if ui["demo"]:
             txt = data.decode("ascii", "ignore")
             if txt[:1] in ("?", "P", "S", "L", "R"):
@@ -1635,6 +1678,12 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             pm.on_line(ln)
         if any(x.startswith("@PEND") or x.startswith("@DEF") for x in lines):
             ui["param_rebuild"] = True
+        if any(x.startswith("@PEND") for x in lines):
+            ui["param_ask_t"] = 0.0
+            # 演示模式也走一遍“发车参数存档”，这样 --gui-test 能验证整条链路
+            if ui["rec_want_params"] and not pm.missing and ui["rec"] is not None:
+                ui["rec_want_params"] = False
+                ui["rec"].save_params([x for x in pm.items if x])
         if any(x.startswith("@SAVE") for x in lines):
             pm.save_local(tag=True)
 
@@ -1820,9 +1869,14 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             paint_rec(True)
             if ui["link"] is not None:
                 ui["rec"].ev("连接 %s @%d" % (ui["port"], ui["baud"]))
-            # 顺手要一份整车参数：@PEND 回来时存成 params_start.csv
-            send("?")
-            set_tip("开始录制：%s" % ui["rec"].name, "ok")
+            # 发车前要一份整车参数：@PEND 回来时存成 params_start.csv。
+            # 先清空旧表、并启动“没回音就重读”的计时，避免读到半张表。
+            pm.clear()
+            ui["pend"].clear()
+            ui["param_ask_t"] = time.time()
+            ui["param_read_tries"] = 0
+            send("?\n")
+            set_tip("开始录制：%s（正在读发车参数…）" % ui["rec"].name, "ok")
         except Exception as e:
             _log("启动录制失败: %r" % (e,))
             set_tip("开始录制失败：%s" % e, "err")
@@ -2109,6 +2163,11 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             ui["ph_key"] = None
         else:
             canvas.itemconfigure(photo["item"], image=photo["img"])
+        # 画面重画会清掉画布上的叠加标签，按缓存补回来，避免每来一帧闪一下
+        if ui["lane_tag"]:
+            draw_lane_overlay(*ui["lane_tag"])
+        if ui["ring_badge"][2]:
+            draw_ring_overlay(*ui["ring_badge"])
         fps_img = len([x for x in ui["img_ts"] if time.time() - x < 3.0]) / 3.0
         img_hint.config(text="%s · %d×%d · #%d · %.1f 帧/秒"
                         % ("IPM" if st.src else "RAW", st.gw, st.gh, st.fid, fps_img))
@@ -2142,6 +2201,34 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         bx = canvas.bbox(txt)
         if bx:
             canvas.coords(box, bx[0] - z(5), bx[1] - z(3), bx[2] + z(5), bx[3] + z(3))
+            canvas.tag_raise(txt, box)
+
+    def draw_ring_overlay(text, color, visible=True):
+        """画面右上角的环岛徽标：彩底深字，识别到的时候一眼能看到。
+
+        遥控（DBG_MANUAL）时控制状态机不跑，但视觉的环岛证据照常发；
+        这时按证据显示「检测中 / 识别到」，不冒充「入环」。
+        """
+        items = canvas.find_withtag("ringtag")
+        if not visible or not text:
+            for i in items:
+                canvas.delete(i)
+            return
+        txt = next((i for i in items if canvas.type(i) == "text"), None)
+        box = next((i for i in items if canvas.type(i) == "rectangle"), None)
+        if txt is None or box is None:
+            for i in items:
+                canvas.delete(i)
+            box = canvas.create_rectangle(0, 0, 0, 0, fill=color, outline="",
+                                          tags="ringtag")
+            txt = canvas.create_text(0, 0, anchor="ne", text="", fill="#04121b",
+                                     font=(UI, 11, "bold"), tags="ringtag")
+        canvas.itemconfigure(txt, text=text)
+        canvas.itemconfigure(box, fill=color)
+        canvas.coords(txt, z(VW) - z(8), z(7))
+        bx = canvas.bbox(txt)
+        if bx:
+            canvas.coords(box, bx[0] - z(7), bx[1] - z(3), bx[2] + z(7), bx[3] + z(3))
             canvas.tag_raise(txt, box)
 
     def save_png(path=None, quiet=False):
@@ -2293,6 +2380,7 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         set_text(num_hint, "lane %s" % lane)
         set_text(chips["路段"], "%s (%d)" % (lane, t["lane"]))
         chips["路段"].config(fg=lcol)
+        ui["lane_tag"] = (lane, lcol)
         if st.gray is not None:              # 还没有图就别在空白画布上挂标签
             draw_lane_overlay(lane, lcol)
 
@@ -2326,19 +2414,61 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         chips["帧龄"].config(fg=GREEN if age < 150 else (AMBER if age < 400 else RED))
 
         if "ring_state" in t:
-            candidate = {-1: "左", 0: "无", 1: "右"}.get(t["ring_evid"], "?")
-            diagnostic = ""
-            if "ring_reason" in t:
-                reasons = ("", "已关闭", "待闭环", "丢跟踪点", "方向冲突",
-                           "证据中断", "断帧", "未找到内边线", "总超时", "未找到出口")
-                reason = t["ring_reason"]
-                diagnostic = " / " + (reasons[reason] or f"证据 {t['ring_hits']}")
-            set_text(ring_detail, f"环岛候选 {candidate}    超时 {t['ring_fault']} 次" + diagnostic)
-            phase = ("待机", "确认", "入环", "环内", "出环", "冷却")[t["ring_state"] % 6]
-            side = {-1: "左", 0: "无", 1: "右"}.get(t["ring_side"], "?")
-            set_text(chips["环岛"], "%s/%s %dms" % (phase, side, t["ring_ms"]))
-            chips["环岛"].config(fg=ACC if t["ring_state"] else DIM)
+            phase = t["ring_state"] % 6
+            ev = t["ring_evid"]
+            # 视觉证据按遥测帧去抖：同一侧连续出现 300ms 才算“识别到”，
+            # 只闪一帧的显示成“检测中”，避免遥控时标签乱跳。
+            if t["t_ms"] != ui["ring_evid_t"]:
+                ui["ring_evid_t"] = t["t_ms"]
+                if ev:
+                    if ui["ring_evid_side"] != ev:
+                        ui["ring_evid_side"] = ev
+                        ui["ring_evid_since"] = t["t_ms"]
+                    ui["ring_show_until"] = now + 0.6      # 离开环岛后标签再留 0.6 秒
+                else:
+                    ui["ring_evid_side"] = 0
+                    ui["ring_evid_since"] = 0
+            held = (t["t_ms"] - ui["ring_evid_since"]) if ui["ring_evid_side"] else 0
+
+            if phase:
+                text, color, vis = ring_badge(phase, t["ring_side"], 0, 0)
+            elif ui["ring_evid_side"] and now < ui["ring_show_until"]:
+                text, color, vis = ring_badge(0, 0, ui["ring_evid_side"], held)
+            else:
+                text, color, vis = "", MUTED, False
+            ui["ring_badge"] = (text, color, vis)
+            if st.gray is not None:
+                draw_ring_overlay(text, color, vis)
+
+            if phase:
+                side_txt = {-1: "左", 0: "无", 1: "右"}.get(t["ring_side"], "?")
+                set_text(chips["环岛"], "%s/%s %dms"
+                         % (RING_PHASES[phase], side_txt, t["ring_ms"]))
+                chips["环岛"].config(fg=ACC)
+            elif vis:
+                side_txt = "左" if ui["ring_evid_side"] < 0 else "右"
+                set_text(chips["环岛"], ("识别到 %s" if held >= 300 else "检测中 %s") % side_txt)
+                chips["环岛"].config(fg=color)
+            else:
+                set_text(chips["环岛"], "无")
+                chips["环岛"].config(fg=MUTED)
+
+            candidate = {-1: "左", 0: "无", 1: "右"}.get(ev, "?")
+            if t["mode"] == 6 and not phase:
+                set_text(ring_detail, "遥控中：视觉候选 %s · 不接管控制" % candidate)
+            else:
+                diagnostic = ""
+                if "ring_reason" in t:
+                    reason = t["ring_reason"]
+                    diagnostic = " / " + (RING_REASONS[reason]
+                                          if reason < len(RING_REASONS) and RING_REASONS[reason]
+                                          else "证据 %d" % t.get("ring_hits", 0))
+                set_text(ring_detail, "环岛候选 %s    超时 %d 次%s"
+                         % (candidate, t["ring_fault"], diagnostic))
         else:
+            ui["ring_badge"] = ("", MUTED, False)
+            if st.gray is not None:
+                draw_ring_overlay("", MUTED, False)
             set_text(ring_detail, "未收到环岛扩展遥测")
             set_text(chips["环岛"], "未启用（老遥测）")
             chips["环岛"].config(fg=MUTED)
@@ -2402,7 +2532,9 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             ("h", "面板说明\n"),
             ("", "实时数值：err（横向误差 px，正=偏右）、steer（转向量）、speed（速度指令）、fps（画面帧率）。\n"
                  "电机输出：占空比（名义转速）+ 前进/反转/停 + 差速混控后的目标轮速。\n"
-                 "状态：模式、摄像头、帧龄（涨=主循环被卡）、视觉耗时、环岛相位、直角弯。\n"),
+                 "状态：模式（含遥控）、摄像头、帧龄（涨=主循环被卡）、视觉耗时、环岛相位/识别、直角弯。\n"
+                 "环岛：画面右上角徽标。遥控时环岛控制不跑，但视觉候选照常显示：\n"
+                 "      同一侧持续 300ms →「识别到」，只闪一帧 →「检测中」，闭环时才显示入环/环内。\n"),
             ("h", "卡住 / 黑屏怎么办\n"),
             ("", "· 串口读写都在后台线程，蓝牙掉线不会把窗口卡死；断链会自己重连，进度看顶部状态。\n"
                  "· 画面一直黑：先按 s 切 RAW，再看『诊断』里的帧计数。\n"
@@ -2511,10 +2643,13 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                         # 收到的行数比 @PBEGIN 报的少 → 传输丢了，排队重读
                         ui["param_ask_t"] = time.time()
                         set_tip("参数表少了 %d 项，准备自动重读…" % pm.missing, "warn")
-                    if ui["rec_want_params"]:
+                    if ui["rec_want_params"] and not pm.missing:
+                        # 只有完整参数表才存；缺项时保留 want 标记，等自动重读后再存
                         ui["rec_want_params"] = False
                         if ui["rec"] is not None:
-                            ui["rec"].save_params([x for x in pm.items if x])
+                            items = [x for x in pm.items if x]
+                            if items and ui["rec"].save_params(items):
+                                set_tip("发车参数已存档 %d 项 → params_start.csv" % len(items), "ok")
                 # 车端回 @OK 时带的是“夹到上下限之后”的真值：把它贴回面板上，
                 # 一眼就能看到车上实际生效的是多少（被限幅了也不会两边数字不一致）
                 if line.startswith("@OK"):
@@ -2930,13 +3065,35 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
         ui["alive"] = True
         result = {}
 
+        if demo:
+            def ring_probe():
+                """模拟遥控（mode=6）时的环岛证据：控制相位 0，只有视觉候选。"""
+                t = st.telem
+                if not t:
+                    return
+                t.update(mode=6, ring_state=0, ring_side=0, ring_evid=-1,
+                         ring_ms=0, ring_fault=0, t_ms=5000)
+                update_panel()
+                t["t_ms"] = 5400          # 同一侧再持续 400ms → 应该从“检测中”变“识别到”
+                update_panel()
+                result["ring_manual"] = chips["环岛"].cget("text")
+                result["mode_manual"] = chips["模式"].cget("text")
+                result["ring_badge_txt"] = ui["ring_badge"][0]
+
+            root.after(800, ring_probe)
+
         def finish():
             try:
                 result["drawn"] = photo["item"] is not None
                 result["items"] = len(canvas.find_all())
                 result["params"] = len(pm.items)
+                result["ring_tag"] = bool(canvas.find_withtag("ringtag"))
+                result["ring_chip"] = chips["环岛"].cget("text")
                 if ui["rec"] is not None:
                     result["recn"] = ui["rec"].n
+                    result["rec_params"] = len(ui["rec"].params)
+                    result["rec_params_csv"] = os.path.isfile(
+                        os.path.join(ui["rec"].dir, "params_start.csv"))
                     ui["rec"].finish()
                     ui["rec"] = None
                 # 回归 1：只点了『读参数』，不该有任何 P 命令发出去
@@ -3035,9 +3192,19 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             raise RuntimeError("界面回调异常: %s" % result["errors"][0])
         print("路段显示：画面标签 %r，状态格 %r"
               % (result.get("lane_tag", ""), result.get("lane_chip", "")))
+        print("环岛显示：画面徽标 %s，状态格 %r"
+              % ("有" if result.get("ring_tag") else "无", result.get("ring_chip", "")))
+        print("录制参数存档：%s 项，params_start.csv %s"
+              % (result.get("rec_params", 0), "已生成" if result.get("rec_params_csv") else "没有"))
         if demo:
             if not result.get("drawn"):
                 raise RuntimeError("演示模式下没有画出图像")
+            if result.get("rec_params") != len(DEMO_PARAMS):
+                raise RuntimeError("录制没存到发车参数：%r" % result.get("rec_params"))
+            if not result.get("rec_params_csv"):
+                raise RuntimeError("录制没有生成 params_start.csv")
+            if not result.get("ring_tag"):
+                raise RuntimeError("演示模式下没有画出环岛徽标")
             if not result.get("recn"):
                 raise RuntimeError("演示模式下没有录到帧")
             if not result.get("params"):
@@ -3047,6 +3214,13 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                                    % result["param_tx"])
             if not result.get("rc_no_rec"):
                 raise RuntimeError("遥控接手时又自动开录了")
+            if result.get("ring_manual") != "识别到 左":
+                raise RuntimeError("遥控时环岛证据没显示成『识别到 左』：%r"
+                                   % result.get("ring_manual"))
+            if result.get("mode_manual") != "遥控":
+                raise RuntimeError("遥控模式没翻译成中文：%r" % result.get("mode_manual"))
+            if result.get("ring_badge_txt") != "环岛 左 · 识别到":
+                raise RuntimeError("画面环岛徽标不对：%r" % result.get("ring_badge_txt"))
             if not result.get("lane_tag", "").startswith("路段"):
                 raise RuntimeError("画面上没有路段标签")
             if bench > 10.0:
@@ -3079,6 +3253,13 @@ def selftest():
     assert ext["ring_side"] == -1 and ext["ring_ms"] == 123 and ext["ring_fault"] == 4
     diagnostic = parse_telem(body + struct.pack("<BbbbII", 3, -1, -1, 0, 123, 4) + bytes((7, 2)))
     assert diagnostic["ring_reason"] == 7 and diagnostic["ring_hits"] == 2
+
+    # 环岛标签：闭环相位优先；遥控时（相位 0）用视觉证据，300ms 才算“识别到”
+    assert ring_badge(0, 0, 0, 0)[2] is False
+    assert ring_badge(0, 0, -1, 100)[0] == "环岛 左 · 检测中"
+    assert ring_badge(0, 0, 1, 500)[0] == "环岛 右 · 识别到"
+    assert ring_badge(3, 1, 1, 0)[0] == "环岛 右 · 环内"
+    assert ring_badge(2, -1, 0, 0)[0] == "环岛 左 · 入环"
 
     gw, gh = 94, 60
     nib = bytearray()

@@ -144,6 +144,12 @@ void app_set_enable(int enable)
         reset_control = 1;
         s_evt = enable ? APP_EVT_GO : APP_EVT_STOP_USER;
     }
+    /* 新的一趟：环岛状态机和"环岛检测日志"一起清零。
+     * 日志清在这里而不是屏幕里，没装屏时也一致；停车后日志保留，方便抄屏幕。 */
+    if (enable && !s_enabled) {
+        ring = (ring_state_t){0};
+        ring_log_reset(s_ms);     /* 同时记下起跑时刻：日志里 TS 就是相对它 */
+    }
     s_enabled = enable ? 1 : 0;
     if (!s_enabled) {
         bsp_motor_stop();
@@ -177,11 +183,14 @@ void app_camera_task(void)
 void app_tick(void)
 {
     /* 按键模块是按 1ms 写的，这里把 5ms 节拍拆成 5 次调用，
-     * 让它保持原来的 20ms 采样/去抖节奏，手感不变。 */
+     * 让它保持原来的 20ms 采样/去抖节奏，手感不变。
+     * 同一个 1ms 节拍顺便给蜂鸣器翻方波（无源蜂鸣器只认方波，
+     * A8 出不了硬件 PWM，见 config.h）。 */
     {
         int i;
         for (i = 0; i < CONTROL_PERIOD_MS; i++) {
             key_tick();
+            bsp_beep_tone_tick();
         }
     }
     s_ms += CONTROL_PERIOD_MS;

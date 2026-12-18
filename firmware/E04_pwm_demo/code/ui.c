@@ -7,6 +7,7 @@
 #include "control.h"
 #include "common_var.h"
 #include "param_store.h"
+#include "ring_ctrl.h"
 
 /* ============================================================
  * ui.c —— 开局启停 + 现场调参
@@ -33,6 +34,103 @@ static uint8  s_dirty = 1;        /* 1 = 参数区要重画 */
 static uint32 s_tlast;            /* 上次刷状态行 */
 static uint32 s_start_at;         /* 非 0 = 正在倒计时 */
 static char   s_txt[20];
+
+/* ---------------- 环岛调试（没有串口时，屏幕就是唯一的眼睛） ----------------
+ * row3（第四行）是"环岛记录"的入口：光标用 U 一直往上走会停在这一行，
+ * 这时按 R 进下一层，看本趟每次环岛检测的明细；在那一层按 L 退回。
+ *   主层 row3：>RING 3 ev  R>      （3 = 本趟检测到几次）
+ *   环岛层页0（汇总）：EV3 F0 / E10 W10 / C7 H0 / T15 X11 / PH5L RS0 / G位图
+ *   环岛层页1..n（每次一条）：EV1/3 L P5 / PH5 RS0 C7 / T312 X1180 Y300 /
+ *                            LS2 D100 TS6210 / E10 H2 B37 / EM62 TT2712 / G位图
+ *   E = 候选帧数（10 = 锁存一次，只认出 1 帧）
+ *   W = 其中在 RUN 状态下的帧数（E 有值但 W=0 → 那是停车后才认的）
+ *   PH= 这一次到达的最高相位（1 确认 2 打角 3 环内 4 出环 5 冷却）
+ *   RS= 结束/失败原因（见 ring_ctrl.h 的 ring_reason_t）
+ *   C = 确认阶段失败次数；T/X/Y = 打角/环内/出环 实际时长(ms)；TT = 整次时长
+ *   P = 连续"8 道门全过"的最长帧数 —— 用来定 rentryn（抗误触发）：
+ *       P 只有 1、车又误触发 → 就是单帧毛刺；P 有 5~20 → 真入口一直很稳，
+ *       rentryn 设 2~3 基本不会误伤真环岛
+ *   LS= 触发那一帧的路段分类（LANE_xxx）；几次误触发的 LS 都一样就说明该加门
+ *   D = 候选→确认用时 ms；TS = 从起跑算起第几 ms（多环岛按它对位置）
+ *   B = 环内走"丢线兜底"的帧数；EM = 环内跟内边线最大偏差 px
+ *       → 第一个顶点转不过去时，B 和 EM 会同时变大
+ *   G = 8 道入口判定的失败情况，1 = 这道没过，从左到右 bit7..bit0
+ * M0 的关键一条：T 会告诉你打角到底打了多久。老代码里它一直是 150~200ms。 */
+static int    s_ring_ev;          /* 候选帧计数（含没在 RUN 时的） */
+static int    s_ring_ev_run;      /* 其中在 RUN 状态下的帧数 */
+static int    s_ring_dbg;         /* 出现过的失败门位（按位或） */
+static int    s_ring_phase;       /* 最近一次非空闲相位 */
+static int    s_ring_side;        /* 最近一次入环方向 */
+static int    s_ring_run_prev;    /* 上一轮是否在跑，用于检测起跑沿 */
+static int    s_ring_reason;      /* 最近一次撤销/失败的原因码 */
+static int    s_ring_hits;        /* 最近一次打角/环内的命中数 */
+static int    s_ring_miss;        /* 最近一次确认阶段的丢帧数 */
+static uint32 s_ring_faults;      /* 已看到的撤销次数，用于捕获新原因 */
+static uint32 s_ring_frames;      /* 上一次统计到的视觉帧号 */
+static int    s_ring_conf;        /* M0：本趟确认阶段失败累计 */
+static int    s_ring_turn;        /* M0：上一次打角实际时长 ms */
+static int    s_ring_loop;        /* M0：上一次环内实际时长 ms */
+static int    s_ring_pass;        /* v7：本趟"连续过门帧数"的最大值（P） */
+
+/* ---------------- 屏幕分层 ----------------
+ * 主层：row0~2 状态、row3 环岛入口/按键提示、row4~ 参数表
+ * 环岛层：整屏都画环岛信息，L 退回主层，U/D（或 R）翻页 */
+enum { UI_L_MAIN = 0, UI_L_RING = 1 };
+static uint8  s_layer;
+static int    s_menu;             /* 1 = 光标停在第四行（环岛记录入口） */
+static int    s_rpage;            /* 环岛层当前页：0 = 汇总，1..n = 第几条日志 */
+
+static void ui_ring_track(void)
+{
+    uint32 fc = app_get_frames();
+    int running;
+    ring_state_t rs;
+
+    if (fc == s_ring_frames) return;      /* 没有新图，不重复计数 */
+    s_ring_frames = fc;
+
+    running = app_is_enabled();
+    if (running && !s_ring_run_prev) {    /* 新的一趟，清零 */
+        s_ring_ev = 0;
+        s_ring_dbg = 0;
+        s_ring_phase = 0;
+        s_ring_side = 0;
+        s_ring_reason = 0;
+        s_ring_ev_run = 0;
+        s_ring_hits = 0;
+        s_ring_miss = 0;
+        s_ring_conf = 0;
+        s_ring_turn = 0;
+        s_ring_loop = 0;
+        s_ring_pass = 0;
+        s_rpage = 0;                      /* 日志已在 app_set_enable 里清空 */
+    }
+    s_ring_run_prev = running;
+
+    if (ring_frame.evidence) ++s_ring_ev;
+    s_ring_dbg |= ring_frame.dbg;
+
+    rs = app_ring_snapshot();
+    if (rs.phase != R_IDLE) {
+        s_ring_phase = (int)rs.phase;
+        s_ring_side = rs.side;
+    }
+    if (rs.phase >= R_TURN_IN && rs.phase <= R_EXIT) {
+        s_ring_hits = rs.hits;
+        s_ring_miss = rs.miss;
+    }
+    if (rs.faults != s_ring_faults) s_ring_faults = rs.faults;
+    /* M0：改用 last_reason。原来的 reason 只在失败那个 5ms tick 里存在，
+     * 下一拍重新进 CONFIRM 就被清成 NONE，屏幕 24ms 才采一次，基本采不到
+     * → 以前屏幕上永远 RS0，看着像"没失败"。 */
+    if (rs.last_reason != R_REASON_NONE) s_ring_reason = (int)rs.last_reason;
+    s_ring_conf = rs.conf_fail;
+    s_ring_turn = rs.turn_seen;
+    s_ring_loop = rs.loop_seen;
+    s_ring_pass = rs.pass_max;
+
+    if (running && ring_frame.evidence) ++s_ring_ev_run;
+}
 
 static void ui_adjust(float d)
 {
@@ -68,20 +166,56 @@ static void ui_start_req(void)
 
 static void ui_key(uint8_t k)
 {
-    switch (k) {
-    case KEY_M:
+    /* M 在任何层都有效：随时能停车/发车，安全第一 */
+    if (k == KEY_M) {
         if (s_start_at)            s_start_at = 0;      /* 倒计时中：取消 */
         else if (app_is_enabled()) ui_stop();
         else                       ui_start_req();
+        return;
+    }
+
+    /* ---------- 环岛层：L 退回，U/D（或 R）翻页 ---------- */
+    if (s_layer == UI_L_RING) {
+        int pages = ring_log_n + 1;
+        if (pages < 1) pages = 1;
+        switch (k) {
+        case KEY_L: s_layer = UI_L_MAIN; break;
+        case KEY_U: s_rpage = (s_rpage + pages - 1) % pages; break;
+        case KEY_D:
+        case KEY_R: s_rpage = (s_rpage + 1) % pages; break;
+        default: break;
+        }
+        s_dirty = 1;
+        return;
+    }
+
+    /* ---------- 主层 ---------- */
+    switch (k) {
+    case KEY_U:
+        if (s_menu) break;                        /* 已经在菜单行：不动 */
+        else if (s_sel == 0) s_menu = 1;           /* 从第一个参数再往上 → 环岛入口 */
+        else --s_sel;
         break;
-    case KEY_U: s_sel = (uint8)((s_sel + N_PARAM - 1) % N_PARAM); s_dirty = 1; break;
-    case KEY_D: s_sel = (uint8)((s_sel + 1) % N_PARAM);           s_dirty = 1; break;
-    case KEY_L: ui_adjust(-param_store_at(s_sel)->step_lo); break;
-    case KEY_R: ui_adjust(+param_store_at(s_sel)->step_lo); break;
-    case KEY_A: ui_adjust(-param_store_at(s_sel)->step_hi); break;
-    case KEY_B: ui_adjust(+param_store_at(s_sel)->step_hi); break;
+    case KEY_D:
+        if (s_menu) s_menu = 0;                    /* 从菜单行回到第一个参数 */
+        else s_sel = (uint8)((s_sel + 1) % N_PARAM);
+        break;
+    case KEY_R:
+        if (s_menu) { s_layer = UI_L_RING; s_rpage = 0; }   /* 进环岛层 */
+        else ui_adjust(+param_store_at(s_sel)->step_lo);
+        break;
+    case KEY_L:
+        if (!s_menu) ui_adjust(-param_store_at(s_sel)->step_lo);
+        break;
+    case KEY_A:
+        if (!s_menu) ui_adjust(-param_store_at(s_sel)->step_hi);
+        break;
+    case KEY_B:
+        if (!s_menu) ui_adjust(+param_store_at(s_sel)->step_hi);
+        break;
     default: break;
     }
+    s_dirty = 1;
 }
 
 /* 前三行状态 + 一行提示：每行都控制在 16 个字符以内 */
@@ -110,8 +244,21 @@ static void ui_status(void)
              (double)app_get_speed(), app_get_duty_l() / 100, app_get_duty_r() / 100);
     screen_line(2, s_txt);
 
-    /* 末尾 * 表示“有改动还没存进 Flash”：下次按 M 发车时写一次，写完就消失 */
-    screen_line(3, param_store_dirty() ? "M GO UDLR AB  *" : "M GO UDLR AB   ");
+    /* row3（第四行）：环岛记录的入口 + 按键提示。
+     * 光标用 U 一直往上走会停在这一行（前面出现 '>'），这时按 R 进环岛层，
+     * 里面能看到本趟每一次环岛检测的明细；在那一层按 L 退回。
+     * 没选中时右边显示本趟检测到几次环岛（EV0 = 一次都没认到）。 */
+    if (s_menu) {
+        int tot = ring_log_total > 99 ? 99 : ring_log_total;
+        snprintf(s_txt, sizeof(s_txt), ">RING %d ev R>", tot);
+        screen_line(3, s_txt);
+    } else if (param_store_dirty()) {
+        screen_line(3, "M GO UDLR AB  *");
+    } else {
+        int tot = ring_log_total > 99 ? 99 : ring_log_total;
+        snprintf(s_txt, sizeof(s_txt), "M GO UDLR  EV%d", tot);
+        screen_line(3, s_txt);
+    }
 }
 
 /* 参数区：屏高减 4 行，光标走出去就跟着滚 */
@@ -127,13 +274,104 @@ static void ui_params(void)
         uint16 idx = (uint16)(first + i);
         const param_desc_t *p = param_store_at(idx);
 
-        /* >kp 0.0200 = 10 字符 */
+        /* >kp 0.0200 = 10 字符。光标停在第四行时，参数行不再显示 '>' */
         if (!p) break;
         snprintf(s_txt, sizeof(s_txt), "%c%-2s %.*f",
-                 (idx == s_sel) ? '>' : ' ', p->name, (int)p->dot,
+                 (!s_menu && idx == s_sel) ? '>' : ' ', p->name, (int)p->dot,
                  (double)param_store_value(idx));
         screen_line((uint16)(4 + i), s_txt);
     }
+}
+
+/* ============================================================
+ * 环岛层：整屏显示环岛信息
+ * ------------------------------------------------------------
+ * 页 0 = 本趟汇总（老的页A+页B 都在这里）
+ * 页 1..n = 每次检测一条，新的在最后（ring_log 里就是这个顺序）
+ * 每行 ≤16 字符（竖屏 128 宽刚好），多出来的行用空格刷掉。
+ * ============================================================ */
+static void ui_ring_draw(void)
+{
+    uint16 rows = screen_rows();
+    uint16 r = 0;
+    int n = ring_log_n;
+
+    if (s_rpage < 0 || s_rpage > n) s_rpage = 0;
+
+    if (s_rpage == 0) {
+        /* ---------- 汇总页 ---------- */
+        int d = s_ring_dbg;
+        int tot = ring_log_total > 99 ? 99 : ring_log_total;
+
+        screen_line(r++, "RING SUM");
+        snprintf(s_txt, sizeof(s_txt), "EV%d F%u", tot,
+                 (unsigned)(s_ring_faults > 99u ? 99u : s_ring_faults));
+        screen_line(r++, s_txt);
+        /* E = 候选帧（全部） W = 其中在 RUN 下的：E有值W=0 → 停车后才认的 */
+        snprintf(s_txt, sizeof(s_txt), "E%d W%d",
+                 s_ring_ev > 99 ? 99 : s_ring_ev,
+                 s_ring_ev_run > 99 ? 99 : s_ring_ev_run);
+        screen_line(r++, s_txt);
+        /* C = 确认失败次数 H = 命中 P = 连续过门帧数最大值（rentryn 参考） */
+        snprintf(s_txt, sizeof(s_txt), "C%d H%d P%d",
+                 s_ring_conf > 99 ? 99 : s_ring_conf,
+                 s_ring_hits > 9 ? 9 : s_ring_hits,
+                 s_ring_pass > 99 ? 99 : s_ring_pass);
+        screen_line(r++, s_txt);
+        snprintf(s_txt, sizeof(s_txt), "T%d X%d",
+                 s_ring_turn / 10, s_ring_loop / 10);
+        screen_line(r++, s_txt);
+        /* PH = 最近一次非空闲相位 + 方向；RS = 最近一次失败原因 */
+        snprintf(s_txt, sizeof(s_txt), "PH%d%s RS%d", s_ring_phase,
+                 s_ring_side < 0 ? "L" : s_ring_side > 0 ? "R" : "-",
+                 s_ring_reason);
+        screen_line(r++, s_txt);
+        snprintf(s_txt, sizeof(s_txt), "G%d%d%d%d%d%d%d%d",
+                 (d >> 7) & 1, (d >> 6) & 1, (d >> 5) & 1, (d >> 4) & 1,
+                 (d >> 3) & 1, (d >> 2) & 1, (d >> 1) & 1, d & 1);
+        screen_line(r++, s_txt);
+        snprintf(s_txt, sizeof(s_txt), "L back U/D pg");
+        screen_line(r++, s_txt);
+    } else {
+        /* ---------- 第 s_rpage 条检测记录 ---------- */
+        const ring_event_t *e = &ring_log[s_rpage - 1];
+        int d = e->gates;
+
+        /* EV 序号/总数 + 方向 + P 连续过门帧数（误触发看这里） */
+        snprintf(s_txt, sizeof(s_txt), "EV%d/%d %s P%d", s_rpage, n,
+                 e->side < 0 ? "L" : e->side > 0 ? "R" : "-",
+                 (int)e->pass_max);
+        screen_line(r++, s_txt);
+        /* PH = 最高相位 RS = 结束原因 C = 确认失败次数 */
+        snprintf(s_txt, sizeof(s_txt), "PH%d RS%d C%d",
+                 (int)e->max_phase, (int)e->reason, (int)e->conf_fail);
+        screen_line(r++, s_txt);
+        /* T/X/Y = 打角/环内/出环 实际时长(ms)，0 = 没走到那一相 */
+        snprintf(s_txt, sizeof(s_txt), "T%d X%d Y%d",
+                 (int)e->t_turn, (int)e->t_loop, (int)e->t_exit);
+        screen_line(r++, s_txt);
+        /* LS = 触发那一帧的路段分类（LANE_xxx） D = 候选→确认 ms
+         * TS = 从起跑算起第几 ms（多个环岛按它排顺序对位置） */
+        snprintf(s_txt, sizeof(s_txt), "LS%d D%d TS%d",
+                 (int)e->lane, (int)e->t_conf, (int)e->t_start);
+        screen_line(r++, s_txt);
+        /* E = 候选帧 H = 命中 B = 环内"丢线兜底"帧数（第一个顶点看这里） */
+        snprintf(s_txt, sizeof(s_txt), "E%d H%d B%d",
+                 (int)e->ev_frames, (int)e->hits, (int)e->fallback);
+        screen_line(r++, s_txt);
+        /* EM = 环内跟内边线的最大偏差 px  TT = 整次时长 ms */
+        snprintf(s_txt, sizeof(s_txt), "EM%d TT%d",
+                 (int)e->err_max, (int)e->t_total);
+        screen_line(r++, s_txt);
+        snprintf(s_txt, sizeof(s_txt), "G%d%d%d%d%d%d%d%d",
+                 (d >> 7) & 1, (d >> 6) & 1, (d >> 5) & 1, (d >> 4) & 1,
+                 (d >> 3) & 1, (d >> 2) & 1, (d >> 1) & 1, d & 1);
+        screen_line(r++, s_txt);
+        snprintf(s_txt, sizeof(s_txt), "L back R>");
+        screen_line(r++, s_txt);
+    }
+
+    for (; r < rows; r++) screen_line(r, "");
 }
 
 void ui_task(void)
@@ -144,6 +382,8 @@ void ui_task(void)
     if (k) ui_key(k);
 
     now = app_get_ms();
+
+    ui_ring_track();               /* 每张新图统计一次环岛候选/门位 */
 
     /* 倒计时到点 → 真正启动 */
     if (s_start_at && (int32)(now - s_start_at) >= 0) {
@@ -159,6 +399,16 @@ void ui_task(void)
 
     if (!screen_ok()) { s_dirty = 0; return; }
 
+    if (s_layer == UI_L_RING) {
+        /* 环岛层独占整屏：定时刷新（时长/计数在跑动中会变），L 退出时再整屏重画 */
+        if (s_dirty || (uint32)(now - s_tlast) >= UI_REFRESH_MS) {
+            s_dirty = 0;
+            s_tlast = now;
+            ui_ring_draw();
+        }
+        return;
+    }
+
     if (s_dirty || (uint32)(now - s_tlast) >= UI_REFRESH_MS) {
         ui_status();
         s_tlast = now;
@@ -172,5 +422,6 @@ void ui_task(void)
 void ui_init(void)
 {
     screen_init();
-    printf("[UI] M=GO/STOP  U/D=select  L/R=step  A/B=big step\r\n");
+    printf("[UI] M=GO/STOP  U/D=select  L/R=step  A/B=big step  "
+           "U->RING log, R=enter, L=back\r\n");
 }

@@ -6,12 +6,14 @@
 static void exercise(int side, uint32_t start)
 {
     ring_state_t s = {0};
-    ring_frame_t frame = {side,2,70,118,0};
+    ring_frame_t frame = {.evidence=side,.tracked=2,.left=70,.right=118,
+                          .near_left=70,.near_right=118};
     control_state_t st;
+    int saw_turn=0, saw_loop=0, saw_exit=0, saw_cool=0;
     control_init(&st);
-    for (unsigned ms=0; ms<=2800; ms+=5) {
+    for (unsigned ms=0; ms<=3200; ms+=5) {
         int fresh = ms%20 == 0;
-        if (ms >= 1600) frame.left = frame.right = -1;
+        if (ms >= 1600) frame.left = frame.right = -1;   /* 到出口：内边线消失 */
         ring_tick(&s, start+ms, 1, fresh, &frame);
         control_input_t in = {0};
         in.updated = fresh;
@@ -20,16 +22,32 @@ static void exercise(int side, uint32_t start)
         ring_apply(&in,&s,&frame);
         control_output_t out = control_update(&st,&g_control_params,&in,.005f);
         if (ms < 100) assert(s.phase==R_CONFIRM && !in.circle_bias);
-        else if (ms < 500) {
-            assert(s.phase==R_TURN_IN && side*(out.wheel_l-out.wheel_r)>0);
-            assert(out.speed<=ring_params.speed);
-        } else if (ms < 1600) {
-            assert(s.phase==R_LOOP && side*in.cam_err==18 && !in.circle_bias);
-        } else if (ms==1640) assert(s.phase==R_EXIT && !ring_mode);
-        if (ms==1940) assert(s.phase==R_COOLDOWN);
-        if (ms==2740) assert(s.phase==R_IDLE && !s.faults);
+        /* 相位驱动的断言：以后调 rconf/rturn/rloop 都不会让这个测试变脆 */
+        switch (s.phase) {
+        case R_TURN_IN:
+            saw_turn = 1;
+            assert(side*in.circle_bias > 0);              /* 打角朝环岛那一侧 */
+            assert(out.speed <= ring_params.speed + 1e-4f);/* 打角时限速 */
+            assert(side*(out.wheel_l-out.wheel_r) > 0);   /* 差速方向正确 */
+            break;
+        case R_LOOP:
+            saw_loop = 1;
+            /* 环内贴内边线：cam_err = x-94-side*roff（x=70 → side*cam_err=18），
+             * 有内边线时不许再用开环打角 */
+            if (in.valid && frame.near_left >= 0 && frame.near_right >= 0 &&
+                !frame.straight && frame.left >= 0) {
+                assert(!in.circle_bias);
+                assert(side*in.cam_err == 18);
+            }
+            break;
+        case R_EXIT:     saw_exit = 1; break;
+        case R_COOLDOWN: saw_cool = 1; break;
+        default: break;
+        }
         if (ms==2000) frame.evidence=0;
     }
+    assert(saw_turn && saw_loop && saw_exit && saw_cool);
+    assert(s.phase==R_IDLE && !s.faults && !ring_mode);
 }
 static void test_entrance_geometry(void)
 {
@@ -62,37 +80,139 @@ int main(void)
     ring_tick(&interrupted, 0, 1, 1, &candidate);
     ring_tick(&interrupted, 25, 1, 1, &candidate);
     assert(interrupted.phase == R_CONFIRM);
+    /* 允许丢 2 帧（入口处车头一晃、阈值临界就会闪断），第 3 帧还丢才撤销 */
     candidate.evidence = 0;
     ring_tick(&interrupted, 50, 1, 1, &candidate);
+    assert(interrupted.phase == R_CONFIRM && interrupted.miss == 1);
+    ring_tick(&interrupted, 75, 1, 1, &candidate);
+    assert(interrupted.phase == R_CONFIRM && interrupted.miss == 2);
+    ring_tick(&interrupted, 100, 1, 1, &candidate);
     assert(interrupted.phase == R_IDLE &&
            interrupted.reason == R_REASON_EVIDENCE_GAP);
+    /* M0：确认阶段的失败也要留下来（否则屏幕上永远是 RS0） */
+    assert(interrupted.last_reason == R_REASON_EVIDENCE_GAP &&
+           interrupted.conf_fail == 1);
     exercise(-1,0);
     exercise(1,UINT32_MAX-200);
+    /* 直道上持续给同向证据：不再因为 straight 撤销入环，
+     * 但要能自己走完一圈回到待机，不能挂死。 */
     ring_state_t s={0};
-    ring_frame_t f={-1,2,70,118,1};
-    for (int i=0;i<600;i++) ring_tick(&s,20*i,1,1,&f);
-    assert(s.phase==R_IDLE && s.blocked && s.faults==1 && !ring_mode);
-    ring_tick(&s,12000,0,0,&f);
-    ring_tick(&s,12020,1,1,&f);
-    ring_tick(&s,12120,1,0,&f);
-    assert(s.phase==R_CONFIRM);
-    f.evidence=1;
-    ring_tick(&s,12125,1,1,&f);
-    assert(s.phase==R_IDLE);
-    ring_tick(&s,12200,1,1,&f);
-    ring_tick(&s,12300,1,1,&f);
-    ring_tick(&s,12450,1,0,&f);
-    assert(s.phase==R_IDLE && s.faults==2);
-    ring_tick(&s,12500,0,0,&f);
-    f.straight=0;
-    for (int i=0;i<=400;i++) ring_tick(&s,13000+i*20,1,1,&f);
-    assert(s.phase==R_IDLE && !ring_mode && s.faults==3);
+    ring_frame_t f={.evidence=-1,.tracked=2,.left=70,.right=118,
+                    .near_left=70,.near_right=118,.straight=1};
+    uint32_t t=0;
+    int guard;
+    for (guard=0; guard<400 && s.phase!=R_COOLDOWN; ++guard, t+=20)
+        ring_tick(&s,t,1,1,&f);
+    assert(s.phase==R_COOLDOWN && s.faults==0);
+    f.evidence=0;
+    for (guard=0; guard<100 && s.phase!=R_IDLE; ++guard, t+=20)
+        ring_tick(&s,t,1,1,&f);
+    assert(s.phase==R_IDLE && !ring_mode);
+
+    /* 打角一开始有线、后面甩丢了（实车 277/278 就是这样）：仍然要进环内。
+     * 只有"整段 400ms 一帧线都没有"才撤销。 */
+    {
+        ring_state_t s2={0};
+        ring_frame_t f2={.evidence=-1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118};
+        ring_tick(&s2,0,1,1,&f2);          /* 候选 */
+        ring_tick(&s2,100,1,1,&f2);        /* 确认 → 入环 */
+        assert(s2.phase==R_TURN_IN);
+        ring_tick(&s2,120,1,1,&f2);        /* 打角第一帧，还有线 */
+        f2.tracked=0;
+        f2.evidence=0;
+        for (guard=0; guard<20; ++guard) ring_tick(&s2,140+guard*20,1,1,&f2);
+        assert(s2.phase==R_LOOP && s2.faults==0);
+    }
+
+    /* 入环打角时整条线都丢了：撤销，并锁住等冷却 */
+    ring_state_t g={0};
+    ring_frame_t h={.evidence=-1,.tracked=2,.left=70,.right=118,
+                    .near_left=70,.near_right=118};
+    ring_tick(&g,0,1,1,&h);            /* 候选 */
+    ring_tick(&g,100,1,1,&h);          /* 100ms 确认完成 → 入环 */
+    assert(g.phase==R_TURN_IN);
+    h.tracked=0;
+    h.evidence=0;
+    for (guard=0; guard<40 && g.faults==0; ++guard)
+        ring_tick(&g,120+guard*20,1,1,&h);
+    assert(g.faults==1 && g.reason==R_REASON_NO_INNER_EDGE && g.blocked);
+
+    /* 冷却：先连续看不到证据才重新武装 */
+    h.tracked=2;
+    for (guard=0; guard<60; ++guard) ring_tick(&g,2000+guard*20,1,1,&h);
+    assert(!g.blocked);
+    h.evidence=-1;
+    ring_tick(&g,4000,1,1,&h);
+    assert(g.phase==R_CONFIRM || g.phase==R_TURN_IN);
+
+    /* 禁用 / 总超时看门狗 */
     ring_params.en=0;
-    for (int i=0;i<10;i++) ring_tick(&s,22000+i*20,1,1,&f);
-    assert(s.phase==R_IDLE);
+    for (guard=0; guard<10; ++guard) ring_tick(&g,50000+guard*20,1,1,&h);
+    assert(g.phase==R_IDLE);
     ring_params.en=1;
-    ring_tick(&s,23000,1,1,&f);
-    ring_tick(&s,30000,1,1,&f);
-    assert(s.phase==R_IDLE && s.faults==4);
+    ring_tick(&g,60000,1,1,&h);
+    ring_tick(&g,67000,1,1,&h);
+    assert(g.phase==R_IDLE && g.reason==R_REASON_TOTAL_TIMEOUT && g.blocked);
+
+    /* M0：整段走完要在 ring_log 里留下一条（屏幕"环岛层"读的就是它）。
+     * 一趟跑好几个环岛时，每条都占一格，所以条数/时长/门位必须对得上。 */
+    {
+        ring_state_t s3={0};
+        ring_frame_t f3={.evidence=-1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118,.dbg=0x50,
+                         .gate_pass=3,.lane=LANE_LEFT_TURN};
+        ring_log_reset(5000);
+        assert(ring_log_n==0 && ring_log_total==0);
+        ring_tick(&s3,5000,1,1,&f3);           /* 候选 */
+        ring_tick(&s3,5100,1,1,&f3);           /* 确认完成 → 打角 */
+        assert(s3.phase==R_TURN_IN);
+        uint32_t t3;
+        for (guard=0, t3=5120; guard<300 && s3.phase!=R_IDLE; ++guard, t3+=20) {
+            if (t3 >= 6600) {                  /* 到出口：整行没线 */
+                f3.left = f3.right = -1;
+                f3.near_left = f3.near_right = -1;
+            }
+            ring_tick(&s3,t3,1,1,&f3);
+        }
+        assert(s3.phase==R_IDLE);
+        assert(ring_log_n==1 && ring_log_total==1);
+        assert(ring_log[0].side==-1);
+        assert(ring_log[0].max_phase==R_COOLDOWN);   /* 六相都走完了 */
+        assert(ring_log[0].t_conf==100);             /* 候选→确认 = 100ms */
+        assert(ring_log[0].t_turn>=150);             /* 打角至少 RING_TURN_MIN_MS */
+        assert(ring_log[0].t_loop>=1100);            /* 环内至少 rloop */
+        assert(ring_log[0].t_exit>=300);
+        assert(ring_log[0].t_total>=2700);
+        assert(ring_log[0].gates==0x50);             /* 入口门位快照 */
+        assert(ring_log[0].ev_frames>=2);            /* 候选帧（含锁存） */
+        assert(ring_log[0].reason==R_REASON_NONE);   /* 正常走完，不是撤销 */
+        assert(s3.turn_seen==ring_log[0].t_turn && s3.loop_seen==ring_log[0].t_loop);
+        /* v7 诊断字段：误触发看 P/LS，第一个顶点看 B/EM/TS */
+        assert(ring_log[0].pass_max==3);             /* 连续过门帧数 */
+        assert(ring_log[0].lane==LANE_LEFT_TURN);    /* 触发那一帧的路段 */
+        assert(ring_log[0].t_start==0);              /* 起跑后 0ms 认到 */
+        assert(ring_log[0].fallback>0);              /* 环内确实走了丢线兜底 */
+        assert(s3.pass_max==3);                      /* 本趟最长连续过门 */
+        /* 入口门槛 rentryn：只有"连续过门帧数 >= rentryn"时 camera 才发布候选
+         *（锁存逻辑在 camera.c，这里按它的行为喂帧）。顺带验证 P 的累计。 */
+        ring_log_reset(8000);
+        ring_state_t s4={0};
+        ring_frame_t f4={.evidence=0,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118};
+        ring_params.entry_n = 3;
+        f4.gate_pass = 1;
+        ring_tick(&s4,8000,1,1,&f4);
+        assert(s4.phase==R_IDLE && ring_log_total==0);
+        f4.gate_pass = 2;
+        ring_tick(&s4,8020,1,1,&f4);
+        assert(s4.phase==R_IDLE && ring_log_total==0);
+        f4.gate_pass = 3;
+        f4.evidence = -1;                            /* 第 3 帧才够门槛 → 有候选 */
+        ring_tick(&s4,8040,1,1,&f4);
+        assert(s4.phase==R_CONFIRM);
+        assert(s4.pass_max==3);                      /* P 记到了连续 3 帧 */
+        ring_params.entry_n = 1;
+    }
     return 0;
 }

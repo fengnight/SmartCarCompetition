@@ -19,13 +19,13 @@
  *   · 某个轮子前进时反而后退 → 把对应的 DIR_INVERT 翻转（0<->1）。
  *   · 命令 2 动的是右轮 → 把左右两组的 PWM/DIR 宏对调
  */
-#define MOTOR_L_PWM_PIN     TIM1_PWM_MAP3_CH1_E9
-#define MOTOR_L_DIR_PIN     E11
-#define MOTOR_L_DIR_INVERT  0
-
-#define MOTOR_R_PWM_PIN     TIM1_PWM_MAP3_CH4_E14
-#define MOTOR_R_DIR_PIN     E13
+#define MOTOR_R_PWM_PIN     TIM1_PWM_MAP3_CH1_E9
+#define MOTOR_R_DIR_PIN     E11
 #define MOTOR_R_DIR_INVERT  1
+
+#define MOTOR_L_PWM_PIN     TIM1_PWM_MAP3_CH4_E14
+#define MOTOR_L_DIR_PIN     E13
+#define MOTOR_L_DIR_INVERT  0
 
 #define MOTOR_PWM_FREQ      17000       /* PWM 频率(Hz)，10k~20k 都可以 */
 
@@ -101,29 +101,35 @@
 #define SCREEN_DIR          TFT180_PORTAIT
 
 /* ---------------- 蜂鸣器（环岛进 / 出提示音 + 上电自检） ----------------
- * 【重点】以前"蜂鸣器不响"是因为用 GPIO 拉电平去驱动无源蜂鸣器：
- *   无源蜂鸣器（3脚/2脚模块里标着 2.7k 的那种）只认方波，
- *   直流电平最多"哒"一声。现在改成和软件一轮 buzzer.c 一样的做法 —— PWM 出方波。
+ * 【引脚】实车接在 A8（以前这里写的是 C13）。
  *
- * C13 在逐飞库里就是 TIM8_CH4 的重映射口，所以不用改线：
- *   BEEP_PWM_PIN = TIM8_PWM_MAP1_CH4_C13
- * 占空比 50% 出声、0 静音；频率 2700Hz 是无源蜂鸣器的谐振点。
- * 有源蜂鸣器接上去同样会响（只是音色是它自己的），不用改。
+ * 【为什么 A8 不能用 PWM】
+ *   A8 在逐飞库里唯一能当 PWM 的映射是 TIM1_PWM_MAP0_CH1_A8，
+ *   而右电机是 TIM1_PWM_MAP3_CH1_E9 —— **同一个 TIM1、同一个 CH1**，
+ *   而且 bsp_motor_init() 里 pwm_init 会执行 GPIO_FullRemap_TIM1：
+ *     · 整重映射开着的时候 CH1 物理上只到 E9，A8 根本拿不到波形（不响）；
+ *     · pwm_init 还会重写 TIM1 的 PSC/ARR，把电机频率改成 BEEP_FREQ，
+ *       并且右轮会被灌进 50% 占空比（车会自己跑）。
+ *   所以 A8 一律当普通 GPIO 用，见下面 BEEP_SOFT_TONE。
  *
- *   · 换线：改 BEEP_PWM_PIN，必须选支持 PWM 的定时器口（见 docs/07_引脚表.md）
- *   · 车上其实是普通 IO / 有源蜂鸣器：BEEP_USE_PWM 改 0，退回给电平的写法，
- *     这时用 BEEP_GPIO_PIN，低电平响就把 BEEP_ACTIVE_HIGH 改 0
- *   · 没装蜂鸣器：BEEP_ENABLE 改 0，整个模块变空操作
+ * 【两种驱动方式】
+ *   · 无源蜂鸣器（2.7k 那种，只认方波）：BEEP_SOFT_TONE = 1
+ *     软件方波：5ms 中断里那段"拆成 5 次 key_tick()"的 1ms 节拍顺手翻一次电平，
+ *     约 500Hz。别嫌它频率低 —— 无源蜂鸣器 500Hz 一样响，只是没 2.7k 那么尖。
+ *   · 有源蜂鸣器（给电平就响）：BEEP_SOFT_TONE = 0，纯电平；
+ *     低电平响就把 BEEP_ACTIVE_HIGH 改 0。
+ *   · 没装蜂鸣器：BEEP_ENABLE = 0，整个模块变空操作。
  *
- * 响的时长是"进环"和"出环"两档，靠听长短就能分辨：80ms（短）= 进环，180ms（长）= 出环。
+ * 时长靠听长短分辨：80ms（短）= 进环，180ms（长）= 出环。
  * 自检：上电"嘀—嘀"两声；串口发 t 再响 200ms，用来单独验证蜂鸣器。
  */
 #define BEEP_ENABLE         1
-#define BEEP_USE_PWM        1                       /* 1=PWM 方波（无源/有源都响） 0=普通IO */
-#define BEEP_PWM_PIN        TIM8_PWM_MAP1_CH4_C13   /* C13 = TIM8_CH4（重映射） */
-#define BEEP_GPIO_PIN       C13                     /* BEEP_USE_PWM=0 时用这个口 */
-#define BEEP_FREQ           2700                    /* 方波频率(Hz)：无源蜂鸣器谐振点 */
-#define BEEP_ACTIVE_HIGH    1                       /* 仅 BEEP_USE_PWM=0 时有效 */
+#define BEEP_USE_PWM        0                       /* A8 不能走 PWM，见上面说明 */
+#define BEEP_SOFT_TONE      1                       /* 1=GPIO 软件方波(无源) 0=纯电平(有源) */
+#define BEEP_GPIO_PIN       A8                      /* 实车蜂鸣器接在 A8 */
+#define BEEP_PWM_PIN        TIM8_PWM_MAP1_CH4_C13   /* 仅在换到别的 PWM 口时才用得到 */
+#define BEEP_FREQ           2700                    /* 仅 PWM 模式用；软方波约 500Hz */
+#define BEEP_ACTIVE_HIGH    1                       /* 1=高电平响；模块低电平响就改 0 */
 #define BEEP_BOOT_MS        70      /* 上电自检：响几声、每声多久(ms)；0=不自检 */
 #define BEEP_MS             80      /* 进环：响多久(ms) */
 #define BEEP_EXIT_MS        180     /* 出环：响多久(ms)，比进环长一点好分辨 */

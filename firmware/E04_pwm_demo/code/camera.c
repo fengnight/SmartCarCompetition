@@ -412,6 +412,12 @@ void get_center_line(uint8_t start_y, uint8_t dy, uint8_t* go_left, uint8_t* go_
             , HALF_SEARCH_WIDTH + fast_abs(circle_search_intension) * 2);
         /* Record actual detections before center-line extrapolation. */
         if (start_y - i <= TRACK_FAR_1) {
+            /* 近处那一行单独记一份：入环打角时远端经常是空的，
+             * 入环完成判定和环内贴线都用近处这条。 */
+            if (ring_frame.near_left < 0 && l_edge_x[i] >= 0)
+                ring_frame.near_left = l_edge_x[i];
+            if (ring_frame.near_right < 0 && r_edge_x[i] >= 0)
+                ring_frame.near_right = r_edge_x[i];
             ring_frame.left = l_edge_x[i];
             ring_frame.right = r_edge_x[i];
         }
@@ -1399,6 +1405,7 @@ void image_process()
     int mode = ring_mode;
     ring_frame = (ring_frame_t){0};
     ring_frame.left = ring_frame.right = -1;
+    ring_frame.near_left = ring_frame.near_right = -1;
     if (mode) {
         left_search = mode < 0;
         right_search = mode > 0;
@@ -1519,21 +1526,82 @@ void image_process()
     (void)check_lost_lane(tracked_point);
     ring_frame.tracked = tracked_point;
     ring_frame.corner_row = center_end_row;
-    /* Resolve track elements using this frame before lane hysteresis. */
-    if (tracked_point && !mode) {
-        const int crossing = m7_0_data.lane_status == LANE_CROSS ||
-                             (l_center_len > 15 && r_center_len > 15);
-        if (ring_params.en && !crossing && center_x_cnt >= 3 &&
-            m7_0_data.lane_status != LANE_Z_CURVE &&
-            center_end_row < 45 && fabsf(avr_err) < 6) {
-            CircleType_t type = circle_process(last_start_x);
-            int side = type == CIRCLE_TYPE_LEFT ? -1 : type == CIRCLE_TYPE_RIGHT ? 1 : 0;
-            if (side) {
-                int stem = ring_stem_continues(center_x, center_end_row, start_y,
-                    VERTICAL_DY, last_start_x, side < 0 ? l_searched : r_searched);
-                ring_frame.evidence = ring_entrance_side(side, stem, crossing);
+    /* v7：日志回看用。cam_err 用来判断"第一个顶点时车被甩出去多远"，
+     * lane 用来判断"误触发的那一刻车在什么路段"。 */
+    ring_frame.cam_err = m7_0_data.cam_err;
+    ring_frame.lane = (int)m7_0_data.lane_status;
+    /* Resolve track elements using this frame before lane hysteresis.
+     * 改动 1：dbg 逐位记录这一帧是哪道门没过（停车后显示在屏上）。
+     * 改动 2：一次认出就保持 RING_HOLD_FRAMES 帧，别让单帧闪断把确认打断。 */
+    {
+        static int s_hold = 0;
+        static int s_side = 0;
+        /* v7：连续"8 道门全过"的帧数。别的道上误触发环岛几乎都是单帧毛刺，
+         * 要求连续 rentryn 帧（屏幕参数，默认 1 = 老行为）就能滤掉。 */
+        static int s_pass = 0;
+        static int s_pass_side = 0;
+        int need_n = ring_params.entry_n < 1 ? 1 : ring_params.entry_n;
+        int dbg = 0;
+
+        if (tracked_point && !mode) {
+            const int crossing = m7_0_data.lane_status == LANE_CROSS ||
+                                 (l_center_len > 15 && r_center_len > 15);
+
+            if (!ring_params.en) dbg |= R_GATE_DISABLED;
+            if (crossing) dbg |= R_GATE_CROSS;
+            if (center_x_cnt < 3) dbg |= R_GATE_FEW;
+            if (m7_0_data.lane_status == LANE_Z_CURVE) dbg |= R_GATE_ZCURVE;
+            if (center_end_row >= RING_FAR_ROW) dbg |= R_GATE_FAR;
+            if (fabsf(avr_err) >= 6.0f) dbg |= R_GATE_ERR;
+
+            if (!dbg) {
+                CircleType_t type = circle_process(last_start_x);
+                int side = type == CIRCLE_TYPE_LEFT ? -1 : type == CIRCLE_TYPE_RIGHT ? 1 : 0;
+                if (!side) {
+                    dbg |= R_GATE_ARC;
+                    s_pass = 0;
+                } else {
+                    int stem = ring_stem_continues(center_x, center_end_row, start_y,
+                        VERTICAL_DY, last_start_x, side < 0 ? l_searched : r_searched);
+                    if (!stem) {
+                        dbg |= R_GATE_STEM;
+                        s_pass = 0;
+                    } else {
+                        /* 同一侧连续过门就累加；换边或断一次就重来 */
+                        if (side == s_pass_side) {
+                            if (s_pass < 250) ++s_pass;
+                        } else {
+                            s_pass_side = side;
+                            s_pass = 1;
+                        }
+                        /* 连续够 rentryn 帧才发布候选（=1 时就是老行为） */
+                        if (s_pass >= need_n) {
+                            s_side = side;
+                            s_hold = RING_HOLD_FRAMES;
+                        }
+                    }
+                }
+            } else {
+                s_pass = 0;       /* 这一帧有门没过：连续计数归零 */
+                s_pass_side = 0;
             }
+        } else {
+            /* 丢线 / 环内单边搜线时不保持旧候选 */
+            s_hold = 0;
+            s_pass = 0;
+            s_pass_side = 0;
         }
+
+        if (s_hold > 0) {
+            ring_frame.evidence = s_side;
+            --s_hold;
+        }
+        /* 连续过门帧数（P）：rentryn 该设几、是不是单帧毛刺，看它 */
+        ring_frame.gate_pass = s_pass;
+        /* 只有和环岛相关的帧才记门位：相位非空闲、或这一帧有候选、
+         * 或这一帧所有门都过了。普通直道上的零碎失败不再累计，
+         * 否则屏幕上的 G 永远是 1111…，读不出东西。 */
+        ring_frame.dbg = (ring_active || s_hold > 0 || dbg == 0) ? dbg : 0;
     }
     if (corner_params.enabled && tracked_point && !mode && !ring_frame.evidence)
         ring_frame.corner = corner_detect(center_x, turn_y, start_y, center_end_row,

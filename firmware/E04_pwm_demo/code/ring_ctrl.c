@@ -1,14 +1,116 @@
 #include "ring_ctrl.h"
+#include <string.h>
 
-ring_params_t ring_params = {1,100,400,1100,300,800,7000,6,0.75f,0.32f};
+ring_params_t ring_params = {
+    .en = 1, .conf_ms = 100, .turn_ms = 400, .loop_ms = 1100,
+    .exit_ms = 300, .cool_ms = 800, .max_ms = 7000, .offset_px = 6,
+    .steer = 0.75f, .speed = 0.32f,
+    .loop_k = RING_LOOP_FALLBACK_K, .exit_k = RING_EXIT_K,
+    /* v7 默认值 = 老行为：单帧就能当候选、环内不额外补角。
+     * 先在屏幕上把数据看出来，再决定要不要动这两个。 */
+    .entry_n = 1, .apex_ms = 0, .apex_k = 0.0f,
+};
 ring_frame_t ring_frame;
 volatile int ring_mode;
+volatile int ring_active;
+
+/* ============================================================
+ * 环岛检测日志（屏幕"环岛"层）
+ * ------------------------------------------------------------
+ * ev_* 是"正在累计、还没落盘"的那一条；一次检测结束（回 IDLE）才写进
+ * ring_log[]。同一个环岛口反复确认失败只算一条（GAP 之内的重试合并），
+ * 这样一趟跑几个环岛就能留下几条，不会被确认失败刷屏。
+ * ============================================================ */
+#define RING_LOG_GAP_MS 1500u   /* 超过这么久没有新尝试，就算另一次检测 */
+
+ring_event_t ring_log[RING_LOG_N];
+int ring_log_n;
+int ring_log_total;
+
+static ring_event_t ev;         /* 正在累计的一次检测 */
+static int      ev_on;          /* 1 = 正在累计 */
+static int      ev_live;        /* 1 = 已经过了 TURN_IN（这种一定单独记一条） */
+static uint32_t ev_t0;          /* 第一次候选的时刻 */
+static uint32_t ev_tend;        /* 上一次尝试结束的时刻 */
+static uint32_t ring_run_t0;    /* 本趟起跑时刻：t_start 相对它算，多个环岛能排顺序 */
+
+static uint16_t ms_clamp(uint32_t v)
+{
+    return (uint16_t)(v > 0xFFFFu ? 0xFFFFu : v);
+}
+
+static void ev_clear(void)
+{
+    memset(&ev, 0, sizeof(ev));
+    ev_t0 = ev_tend = 0;
+    ev_on = 0;
+    ev_live = 0;
+}
+
+void ring_log_reset(uint32_t now)
+{
+    ring_log_n = 0;
+    ring_log_total = 0;
+    ring_run_t0 = now;
+    ev_clear();
+}
+
+/* 把正在累计的这次检测写进日志（满了挤掉最旧的一条） */
+static void ev_close(uint32_t now)
+{
+    int i;
+
+    if (!ev_on) return;
+
+    ev.t_total = ms_clamp(now - ev_t0);
+    if (ring_log_n >= RING_LOG_N) {
+        for (i = 1; i < RING_LOG_N; i++) ring_log[i - 1] = ring_log[i];
+        --ring_log_n;
+    }
+    ring_log[ring_log_n++] = ev;
+    ++ring_log_total;
+    ev_clear();
+}
+
+/* 新一次尝试开始。距上次结束太久 → 先把上一条结掉（不同环岛口算两条） */
+static void ev_begin(uint32_t now, int side, int lane)
+{
+    if (ev_on && !ev_live && (now - ev_tend) > RING_LOG_GAP_MS) ev_close(ev_tend);
+    if (!ev_on) {
+        ev_clear();
+        ev_on   = 1;
+        ev_t0   = now;
+        ev_tend = now;
+        ev.ev_frames = 1;       /* 触发这一帧本身也算一帧候选 */
+        /* 误触发最需要这一条：触发那一刻车在什么路段（LANE_xxx） */
+        ev.lane = (uint8_t)(lane < 0 ? 0 : lane > 255 ? 255 : lane);
+        ev.t_start = ms_clamp(now - ring_run_t0);
+    }
+    ev.side = (int8_t)(side < 0 ? -1 : side > 0 ? 1 : 0);
+}
 
 static void enter(ring_state_t *s, ring_phase_t phase, uint32_t now)
 {
+    uint32_t dur = now - s->since;
+
+    /* M0：记下"上一相实际待了多久"。屏幕上的 T/X/Y 就是这三个数：
+     * 老代码里 T 一直是 150~200 —— 这就是"打角打不动"的直接证据。 */
+    if (s->phase == R_TURN_IN && dur <= 0xFFFFu) s->turn_seen = (uint16_t)dur;
+    if (s->phase == R_LOOP    && dur <= 0xFFFFu) s->loop_seen = (uint16_t)dur;
+
+    if (ev_on) {
+        if (s->phase == R_TURN_IN) ev.t_turn = ms_clamp(dur);
+        if (s->phase == R_LOOP)    ev.t_loop = ms_clamp(dur);
+        if (s->phase == R_EXIT)    ev.t_exit = ms_clamp(dur);
+        if ((int)phase > (int)ev.max_phase) ev.max_phase = (uint8_t)phase;
+    }
+
     s->phase = phase;
     s->since = now;
     s->hits = 0;
+    s->miss = 0;
+    s->seen = 0;
+    ring_active = (phase != R_IDLE) ? 1 : 0;
     ring_mode = phase == R_LOOP ? s->side : 0;
     if (phase == R_IDLE) s->side = 0;
 }
@@ -17,8 +119,14 @@ static void abort_ring(ring_state_t *s, uint32_t now, ring_reason_t reason)
 {
     ++s->faults;
     s->reason = reason;
-    s->blocked = 1; /* require clear evidence before rearming */
+    s->last_reason = reason;    /* M0：撤销原因也留下来给屏幕看 */
+    s->blocked = 1;             /* require clear evidence before rearming */
     enter(s, R_IDLE, now);
+    if (ev_on) {                /* 撤销就是这次检测的结局，单独记一条 */
+        ev.reason = (uint8_t)reason;
+        ev_tend = now;
+        ev_close(now);
+    }
 }
 
 void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring_frame_t *f)
@@ -26,8 +134,16 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     const ring_params_t *p = &ring_params;
     uint32_t elapsed = now - s->since;
     int side = f->tracked ? f->evidence : 0;
-    int edge = s->side < 0 ? f->left : f->right;
+    /* 入环完成判定用近处边线：打角时远端那一行经常是空的（转得越大越空）。
+     * 环内/出环判定仍用远端：内边线在远端消失才算到出口。 */
+    int far_edge = s->side < 0 ? f->left : f->right;
+    int edge = s->side < 0 ? f->near_left : f->near_right;
+    if (edge < 0) edge = far_edge;
     if (!enabled || !p->en) {
+        if (ev_on) {            /* 跑着跑着被停车：把这一条也记下来 */
+            ev_tend = now;
+            ev_close(now);
+        }
         if (!p->en) s->reason = R_REASON_DISABLED;
         else if (s->reason == R_REASON_NONE) s->reason = R_REASON_NOT_RUNNING;
         enter(s, R_IDLE, now);
@@ -40,6 +156,11 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
     }
     if (s->phase == R_CONFIRM && now - s->last_frame >= 150u) {
         s->reason = R_REASON_NO_FRAME;
+        s->last_reason = R_REASON_NO_FRAME;
+        if (ev_on) {
+            ev.reason = (uint8_t)R_REASON_NO_FRAME;
+            ev_tend = now;
+        }
         enter(s, R_IDLE, now);
         return;
     }
@@ -48,12 +169,45 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         return;
     }
     if (fresh) s->last_frame = now;
+
+    /* 这一次检测的统计：候选帧数 / 出现过的失败门位 / 连续过门帧数 */
+    if (ev_on && fresh) {
+        if (side && ev.ev_frames < 0xFFFFu) ++ev.ev_frames;
+        if (f->dbg) ev.gates |= (uint8_t)f->dbg;
+        if (f->gate_pass > (int)ev.pass_max) ev.pass_max = (uint8_t)f->gate_pass;
+    }
+    /* 本趟见过的最长"连续过门"帧数：判断 rentryn 能设多大而不误伤真环岛 */
+    if (fresh && f->gate_pass > (int)s->pass_max) s->pass_max = (uint8_t)f->gate_pass;
+
+    /* 环内第一个顶点的诊断：贴住内边线的帧 vs 走"丢线兜底"的帧。
+     * 顶点转不过去时，B（兜底帧数）会明显变大，EM（最大偏差）也会拉高。 */
+    if (fresh && s->phase == R_LOOP && ev_on) {
+        int x = s->side < 0 ? f->near_left : f->near_right;
+        if (x < 0) x = s->side < 0 ? f->left : f->right;
+        if (f->tracked && x >= 0 && !f->straight) {
+            int e = x - 94 - s->side * ring_params.offset_px;
+            if (e < 0) e = -e;
+            if ((unsigned)e > ev.err_max) ev.err_max = (uint16_t)e;
+        } else if (ev.fallback < 0xFFFFu) {
+            ++ev.fallback;
+        }
+    }
+
+    /* ring_apply 的顶点补角要知道"环内待了多久" */
+    s->loop_age = (s->phase == R_LOOP) ? ms_clamp(now - s->since) : 0;
+
+    /* 只到确认就失败的检测：车停在原地不再出候选，也得落一条（否则屏幕上什么都看不到） */
+    if (ev_on && !ev_live && s->phase == R_IDLE && (now - ev_tend) > RING_LOG_GAP_MS) {
+        ev_close(ev_tend);
+    }
+
     switch (s->phase) {
     case R_IDLE:
         if (!fresh) break;
         if (s->blocked) {
             if (!side && f->tracked && elapsed >= (uint32_t)p->cool_ms) s->blocked = 0;
         } else if (side) {
+            ev_begin(now, side, f->lane);
             s->side = side;
             s->started = now;
             enter(s, R_CONFIRM, now);
@@ -63,23 +217,51 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         break;
     case R_CONFIRM:
         if (!fresh) break;
-        if (side != s->side) {
-            s->reason = !f->tracked ? R_REASON_NO_TRACK :
-                        side ? R_REASON_OPPOSITE : R_REASON_EVIDENCE_GAP;
-            enter(s, R_IDLE, now);
-        } else {
+        if (side == s->side) {
+            s->miss = 0;
             ++s->hits;
-            if (elapsed >= (uint32_t)p->conf_ms)
+            if (elapsed >= (uint32_t)p->conf_ms) {
+                if (ev_on) {
+                    ev_live  = 1;      /* 这次真的打角了，必须单独记一条 */
+                    ev.t_conf = ms_clamp(now - ev_t0);
+                }
                 enter(s, R_TURN_IN, now);
+            }
+        } else if (s->miss < 2) {
+            /* 允许丢 1 帧再确认：入口处车头一晃、光斑一闪、阈值临界都会让
+             * 候选闪断一帧。以前一掉帧就整段作废（reason=5 证据中断），
+             * 实车上几乎永远凑不够连续帧，所以进不了环。
+             * 计时不补贴：since 保持原值，确认时间照常累计。 */
+            ++s->miss;
+        } else {
+            ring_reason_t why = !f->tracked ? R_REASON_NO_TRACK :
+                                side ? R_REASON_OPPOSITE : R_REASON_EVIDENCE_GAP;
+            s->reason = why;
+            s->last_reason = why;      /* M0：不再被下一次确认入口清成 NONE */
+            ++s->conf_fail;
+            if (ev_on) {
+                ++ev.conf_fail;
+                ev.reason = (uint8_t)why;
+                ev_tend = now;
+            }
+            enter(s, R_IDLE, now);
         }
         break;
     case R_TURN_IN:
         if (fresh) {
+            if (f->tracked) s->seen = 1;   /* 这一相里到底有没有看见过线 */
             if (f->tracked && edge >= 0 && !f->straight) ++s->hits;
             else s->hits = 0;
         }
-        if (elapsed >= (uint32_t)p->turn_ms) {
-            if (s->hits >= 2) enter(s, R_LOOP, now);
+        /* 几何收尾：连续 2 帧接住内边线就提前进环，turn_ms 只当上限。
+         * 左右两个入口需要的打角时长本来就不一样，固定时长只能顾一边。
+         * 最短时间 RING_TURN_MIN_MS 防止刚起步偶然看到内边线就收手。 */
+        if (s->hits >= 2 && elapsed >= RING_TURN_MIN_MS) {
+            enter(s, R_LOOP, now);
+        } else if (elapsed >= (uint32_t)p->turn_ms) {
+            /* 到了上限：这一相里见过线也认，别因为末尾丢两帧就判失败
+             * （reason 7 撤销后 PD 立刻抢方向，车就来回甩）。 */
+            if (s->hits >= 2 || s->seen) enter(s, R_LOOP, now);
             else abort_ring(s, now, R_REASON_NO_INNER_EDGE);
         }
         break;
@@ -87,7 +269,7 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         if (elapsed >= (uint32_t)p->loop_ms + 1500u) {
             abort_ring(s, now, R_REASON_NO_EXIT);
         } else if (fresh && elapsed >= (uint32_t)p->loop_ms) {
-            if (f->tracked && (edge < 0 || f->straight)) ++s->hits;
+            if (f->tracked && (far_edge < 0 || f->straight)) ++s->hits;
             else s->hits = 0;
             if (s->hits >= 3) enter(s, R_EXIT, now);
         }
@@ -96,7 +278,17 @@ void ring_tick(ring_state_t *s, uint32_t now, int enabled, int fresh, const ring
         if (elapsed >= (uint32_t)p->exit_ms) enter(s, R_COOLDOWN, now);
         break;
     case R_COOLDOWN:
-        if (elapsed >= (uint32_t)p->cool_ms) enter(s, R_IDLE, now);
+        if (elapsed >= (uint32_t)p->cool_ms) {
+            enter(s, R_IDLE, now);
+            if (ev_on) {            /* 一整段走完：落一条"完整环岛"记录 */
+                ev_tend = now;
+                ev_close(now);
+            }
+        }
         break;
+    }
+
+    if (ev_on && s->hits > (int)ev.hits) {
+        ev.hits = (uint8_t)(s->hits > 255 ? 255 : s->hits);
     }
 }

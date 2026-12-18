@@ -158,7 +158,7 @@ control_output_t control_update(control_state_t *st,
 
     /* 误差越大越慢（入弯前提前减速） */
     speed -= p->speed_err_gain * (fabsf(st->err_f) / 100.0f);
-    speed = clampf(speed, p->min_speed, p->base_speed);
+    speed = clampf(speed, fminf(p->min_speed, p->base_speed), p->base_speed);
 
     /* 速度变化率限制：不允许一拍之内从 0 跳到满，保护齿轮 */
     float max_delta = p->speed_slew * dt;
@@ -170,8 +170,13 @@ control_output_t control_update(control_state_t *st,
     /* steer>0 表示要右转：左轮加速、右轮减速。
      * diff_gain 决定差多少：0.85 表示 steer=1 时，左右轮目标速度差 85%。 */
     float steer = st->steer_cmd;
-    if (in->circle_bias && in->valid)
-        steer = clampf(in->circle_bias, -p->steer_max, p->steer_max);
+    /* 环岛打角为主，但保留 20% 的 PD 修正：
+     * 纯开环对车体左右不对称（电机/轮胎/重心）太敏感，左右环需要
+     * 的转角不一样时会直接冲出赛道；全交给 PD 又会被丢线抢走方向。 */
+    if (in->circle_bias != 0.0f) {
+        steer = clampf(0.8f * in->circle_bias + 0.2f * st->steer_cmd,
+                       -p->steer_max, p->steer_max);
+    }
     float d = steer * p->diff_gain;
     float l = speed * (1.0f + d);
     float r = speed * (1.0f - d);
@@ -195,14 +200,41 @@ control_output_t control_update(control_state_t *st,
 void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f)
 {
     in->circle_bias = in->ring_cap = 0;
-    if (s->phase < R_TURN_IN || s->phase > R_EXIT) return;
+    /* 确认阶段就开始限速：打角是按 rspeed 附近的车速标定的，
+     * 等到 R_TURN_IN 才减速，高速冲进来同样的时序会多走一截。 */
+    if (s->phase < R_CONFIRM || s->phase > R_EXIT) return;
     in->ring_cap = ring_params.speed;
-    if (!in->valid || !f->tracked) return;
-    in->lane_status = LANE_CIRCLE;
+    if (s->phase < R_TURN_IN) return;          /* 确认阶段只限速，不打角 */
+
+    /* 入环打角先给出去，再看这一帧有没有线：打角是定时开环的，
+     * 丢一两帧线不应该让它停掉，否则 PD 会抢方向。 */
     if (s->phase == R_TURN_IN) in->circle_bias = s->side * ring_params.steer;
+
+    /* 出环这一段以前完全撒手，车头还带着绕环的趋势，等于直着冲出去。
+     * 现在给一脚方向修正，大小/方向都能在屏上用 rexitk 调。 */
+    if (s->phase == R_EXIT) in->circle_bias = s->side * ring_params.steer * ring_params.exit_k;
+
+    /* 环内贴的是内边线：优先用近处那一行，远端行在大转角时经常是空的 */
+    int x = s->side < 0 ? f->near_left : f->near_right;
+    if (x < 0) x = s->side < 0 ? f->left : f->right;
+
     if (s->phase == R_LOOP) {
-        int x = s->side < 0 ? f->left : f->right;
-        if (x >= 0 && !f->straight)
+        /* v7 顶点补角：环内前 apex_ms 毫秒额外补一脚同向方向。
+         * 六边形的第一个顶点来得早、线又正好断在那里，光靠 PD + 丢线兜底
+         * 经常晚半拍；apex_ms=0 时这段完全不生效（老行为）。 */
+        if (ring_params.apex_ms > 0 && s->loop_age < (uint32_t)ring_params.apex_ms)
+            in->circle_bias = s->side * ring_params.steer * ring_params.apex_k;
+
+        if (in->valid && f->tracked && x >= 0 && !f->straight) {
             in->cam_err = (float)(x - 94 - s->side * ring_params.offset_px);
+        } else {
+            /* 看不到内边线时给一个兜底环内转角：
+             * 六边形顶点压线时线一定会断，0.45 太小掰不过 60°，
+             * 所以系数提到 0.9（见 ring_ctrl.h 的 RING_LOOP_FALLBACK_K）。 */
+            in->circle_bias = s->side * ring_params.steer * ring_params.loop_k;
+        }
     }
+
+    if (!in->valid || !f->tracked) return;     /* 环内贴内边线才必须线有效 */
+    in->lane_status = LANE_CIRCLE;
 }

@@ -54,13 +54,20 @@ static const param_desc_t s_desc[] = {
     { "rexit", &ring_params.exit_ms, 1, 300.0f, 150.0f, 600.0f, 10.0f, 50.0f, 0 },
     { "rcool", &ring_params.cool_ms, 1, 800.0f, 300.0f, 2000.0f, 20.0f, 100.0f, 0 },
     { "rmax", &ring_params.max_ms, 1, 7000.0f, 4000.0f, 7000.0f, 100.0f, 500.0f, 0 },
-    { "roff", &ring_params.offset_px, 1, 6.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
+    { "roff", &ring_params.offset_px, 1, 12.0f, 0.0f, 20.0f, 1.0f, 2.0f, 0 },
     { "rsteer", &ring_params.steer, 0, 0.75f, 0.3f, 0.85f, 0.01f, 0.05f, 2 },
-    { "rspeed", &ring_params.speed, 0, 0.32f, 0.25f, 0.45f, 0.01f, 0.05f, 2 },
+    { "rspeed", &ring_params.speed, 0, 0.32f, 0.10f, 0.45f, 0.01f, 0.05f, 2 },
     { "corn_en", &corner_params.enabled, 1, 1, 0, 1, 1, 1, 0 },
     { "corn_ms", &corner_params.limit_ms, 1, 420, 100, 650, 10, 50, 0 },
     { "corn_v", &corner_params.speed, 0, 0.30f, 0.15f, 0.45f, 0.01f, 0.05f, 2 },
     { "corn_k", &corner_params.steer, 0, 0.68f, 0.2f, 0.85f, 0.01f, 0.05f, 2 },
+    /* 追加在表尾：老记录按索引读，新增项取默认值，不会打乱已存参数 */
+    { "rloopk", &ring_params.loop_k, 0, 0.90f, 0.00f, 1.50f, 0.05f, 0.10f, 2 },
+    { "rexitk", &ring_params.exit_k, 0, -0.60f, -1.50f, 1.50f, 0.05f, 0.10f, 2 },
+    /* v7：入口抗误触发 + 环内第一个顶点。默认值 = 老行为，先看数据再动。 */
+    { "rentryn", &ring_params.entry_n, 1, 1.0f, 1.0f, 5.0f, 1.0f, 1.0f, 0 },
+    { "rapexms", &ring_params.apex_ms, 1, 0.0f, 0.0f, 1500.0f, 50.0f, 200.0f, 0 },
+    { "rapexk", &ring_params.apex_k, 0, 0.00f, 0.00f, 1.50f, 0.05f, 0.20f, 2 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -73,8 +80,8 @@ static const param_desc_t s_desc[] = {
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      4u
-#define PS_MAX          40
+#define PS_VERSION      7u
+#define PS_MAX          48
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
 
@@ -272,7 +279,7 @@ int param_store_load(void)
             uint16 crc, tail;
         } old_record_t;
         const old_record_t *old = (const old_record_t *)PS_PAGE_ADDR;
-        if (old->count != PS_N - 14 || old->count > 24) return -3;
+        if (old->count != PS_N - 17 || old->count > 24) return -3;
         if (old->tail != 0xA55Au) return -4;
         if (old->crc != ps_crc16((const uint8 *)old, offsetof(old_record_t, crc))) return -5;
         for (i = 0; i < old->count; ++i) ps_put(i, old->val[i]);
@@ -281,8 +288,16 @@ int param_store_load(void)
         s_loaded = 1;
         return 0;
     }
-    if (p->version != PS_VERSION && p->version != 3u) return -2; /* 老版本记录，丢掉 */
-    if (p->count != (uint16)(p->version == 3u ? PS_N - 4 : PS_N) || p->count > PS_MAX) return -3;
+    if (p->version < 3u || p->version > PS_VERSION) return -2;   /* 认不出的记录 */
+    {
+        /* 每个版本比当前少几个参数：v3 少 9（v4 加 4、v5 加 rloopk、v6 加 rexitk、
+         * v7 加 rentryn/rapexms/rapexk），v4 少 5，v5 少 4，v6 少 3，v7 = 当前。
+         * 只读已有的前 count 个，缺的取编译默认值，
+         * 这样烧新固件不会把车上已经调好的参数冲掉。 */
+        static const int miss[8] = { 0, 0, 0, 9, 5, 4, 3, 0 };
+        int expect = PS_N - miss[p->version];
+        if ((int)p->count != expect || p->count > PS_MAX) return -3;
+    }
     if (p->tail != 0xA55Au)     return -4;
 
     crc = ps_crc16((const uint8 *)p, (uint32)offsetof(ps_record_t, crc));

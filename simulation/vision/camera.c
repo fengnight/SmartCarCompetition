@@ -410,8 +410,14 @@ void get_center_line(uint8_t start_y, uint8_t dy, uint8_t* go_left, uint8_t* go_
             , last_l, last_r
             , last_center + circle_search_intension//加入巡线引导
             , HALF_SEARCH_WIDTH + fast_abs(circle_search_intension) * 2);
-        /* Record actual detections before center-line extrapolation. */
+        /* Record actual detections before center-line extrapolation.
+         * left/right keep the far end of the band; near_* keep the first row
+         * that really has an edge (ring entrance manoeuvre uses those). */
         if (start_y - i <= TRACK_FAR_1) {
+            if (ring_frame.near_left < 0 && l_edge_x[i] >= 0)
+                ring_frame.near_left = l_edge_x[i];
+            if (ring_frame.near_right < 0 && r_edge_x[i] >= 0)
+                ring_frame.near_right = r_edge_x[i];
             ring_frame.left = l_edge_x[i];
             ring_frame.right = r_edge_x[i];
         }
@@ -1374,6 +1380,7 @@ void image_process()
     int mode = ring_mode;
     ring_frame = (ring_frame_t){0};
     ring_frame.left = ring_frame.right = -1;
+    ring_frame.near_left = ring_frame.near_right = -1;
     if (mode) {
         left_search = mode < 0;
         right_search = mode > 0;
