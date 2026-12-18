@@ -236,3 +236,24 @@ void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *
         if (in->valid) in->cam_err = s->error;
     }
 }
+
+/* Shared by firmware and image replay. An active ring owns the full manoeuvre. */
+void elements_tick(ring_state_t *r, fork_state_t *y, uint32_t now, int run,
+                   int fresh, const ring_frame_t *f)
+{
+    int guard = fork_tick(y, now, run, fresh, r->phase >= R_TURN_IN,
+                          f->evidence || r->phase == R_CONFIRM, &f->fork);
+    ring_tick(r, now, run && !guard, fresh, f);
+}
+
+void fork_apply(control_input_t *in, const fork_state_t *s, const fork_frame_t *f)
+{
+    if (s->phase == F_IDLE) return;
+    int x = fork_target(s, f);
+    if (x >= 0 && in->valid && !in->lost) {
+        in->cam_err = (float)(x - 94);
+        in->lane_status = LANE_SHORT;
+    }
+    if (s->phase != F_BRANCH || f->merge)
+        in->ring_cap = fork_params.speed;
+}

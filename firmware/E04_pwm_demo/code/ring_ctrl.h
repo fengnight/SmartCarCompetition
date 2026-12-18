@@ -1,6 +1,7 @@
 #ifndef RING_CTRL_H
 #define RING_CTRL_H
 #include <stdint.h>
+#include "fork_ctrl.h"
 typedef enum { R_IDLE, R_CONFIRM, R_TURN_IN, R_LOOP, R_EXIT, R_COOLDOWN } ring_phase_t;
 typedef enum {
     R_REASON_NONE, R_REASON_DISABLED, R_REASON_NOT_RUNNING, R_REASON_NO_TRACK,
@@ -20,6 +21,7 @@ typedef struct {
     int sum[3], count[3], open, continuous, last;
 } ring_edge_t;
 typedef struct {
+    fork_frame_t fork;
     int evidence, tracked, straight, center_end_row;
     ring_edge_t edge[2]; /* left, right */
     int width_ok, far_rows;

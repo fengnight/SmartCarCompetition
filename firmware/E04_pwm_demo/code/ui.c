@@ -377,7 +377,11 @@ static void ui_ring_draw(void)
                  s_ring_hits > 9 ? 9 : s_ring_hits,
                  s_ring_pass > 99 ? 99 : s_ring_pass);
         screen_line(r++, s_txt);
-        snprintf(s_txt, sizeof(s_txt), "T%d X%d",
+        fork_state_t y = app_fork_snapshot();
+        if (y.phase || y.passes)
+            snprintf(s_txt, sizeof(s_txt), "Y%d%s N%u", y.phase,
+                     y.side < 0 ? "L" : y.side > 0 ? "R" : "-", (unsigned)y.passes);
+        else snprintf(s_txt, sizeof(s_txt), "T%d X%d",
                  s_ring_turn / 10, s_ring_loop / 10);
         screen_line(r++, s_txt);
         /* PH = 最近一次非空闲相位 + 方向；RS = 最近一次失败原因 */

@@ -58,6 +58,12 @@ static const param_desc_t s_desc[] = {
     { "rexms", &ring_params.exit_min_ms, 1, 1100.0f, 200.0f, 2000.0f, 50.0f, 200.0f, 0 },
     { "rexrow", &ring_params.exit_row, 1, 45.0f, 20.0f, 70.0f, 1.0f, 5.0f, 0 },
     { "rassist", &ring_params.assist, 0, 0.15f, 0, 0.25f, 0.01f, 0.05f, 2 },
+    { "fork_en", &fork_params.enabled, 1, 1, 0, 1, 1, 1, 0 },
+    { "fside", &fork_params.first, 1, -1, -1, 1, 2, 2, 0 },
+    { "fspeed", &fork_params.speed, 0, .25f, .10f, .45f, .01f, .05f, 2 },
+    { "fentryn", &fork_params.entry_n, 1, 3, 1, 6, 1, 1, 0 },
+    { "fcool", &fork_params.cool_ms, 1, 600, 200, 2000, 50, 100, 0 },
+    { "fmax", &fork_params.max_ms, 1, 6000, 1500, 15000, 250, 500, 0 },
 };
 
 #define PS_N    ((int)(sizeof(s_desc) / sizeof(s_desc[0])))
@@ -70,7 +76,7 @@ static const param_desc_t s_desc[] = {
  * ============================================================ */
 #define PS_PAGE_ADDR    (0x08000000u + 0x3F000u)    /* 最后一页：0x0803F000 */
 #define PS_MAGIC        0x50535431u                 /* 'P','S','T','1' */
-#define PS_VERSION      12u
+#define PS_VERSION      13u
 #define PS_MAX          64
 typedef char check_capacity[(PS_N <= PS_MAX) ? 1 : -1];
 
@@ -113,7 +119,7 @@ static void ps_put(int i, float v)
     if (v < d->min) v = d->min;
     if (v > d->max) v = d->max;
     if (d->is_int) {
-        *(int *)d->addr = (int)(v + 0.5f);
+        *(int *)d->addr = (int)(v + (v < 0 ? -0.5f : 0.5f));
     } else {
         *(float *)d->addr = v;
     }
@@ -280,7 +286,7 @@ int param_store_load(void)
     }
     if (p->version < 3u || p->version > PS_VERSION) return -2;   /* 认不出的记录 */
     {
-        static const int sizes[] = {0,0,23,33,37,38,39,42,44,48,52,53};
+        static const int sizes[] = {0,0,23,33,37,38,39,42,44,48,52,53,35};
         int expect = p->version == PS_VERSION ? PS_N : sizes[p->version];
         if ((int)p->count != expect || p->count > PS_MAX) return -3;
     }
@@ -293,7 +299,7 @@ int param_store_load(void)
     for (i = 0; i < PS_N; ++i) {
         static const int legacy[] = {23,25,28,30,31,32,39,42,49,50,51,-1};
         int src = i;
-        if (p->version < PS_VERSION && i >= 23) src = legacy[i - 23];
+        if (p->version < 12u && i >= 23) src = i < 35 ? legacy[i - 23] : -1;
         ps_put(i, src >= 0 && src < p->count ? p->val[src] : s_def[i]);
     }
     s_dirty  = 0;
@@ -335,7 +341,8 @@ int param_store_set(int i, float v)
         int nv;
         if (v < s_desc[i].min) v = s_desc[i].min;
         if (v > s_desc[i].max) v = s_desc[i].max;
-        nv = (int)(v + 0.5f);
+        nv = (int)(v + (v < 0 ? -0.5f : 0.5f));
+        if (s_desc[i].addr == &fork_params.first && nv == 0) return -1;
         if (*(int *)s_desc[i].addr == nv) return 0;
         *(int *)s_desc[i].addr = nv;
     } else {

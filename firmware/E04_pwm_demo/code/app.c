@@ -12,6 +12,16 @@
 #include "bsp_beep.h"
 
 static ring_state_t ring;
+static fork_state_t junction;
+
+fork_state_t app_fork_snapshot(void)
+{
+    uint32 mask = interrupt_global_disable();
+    fork_state_t copy = junction;
+    interrupt_global_enable(mask);
+    return copy;
+}
+
 static volatile ring_frame_t published;
 static volatile control_input_t sample;
 static volatile int reset_control;
@@ -144,6 +154,7 @@ void app_set_enable(int enable)
      * 日志清在这里而不是屏幕里，没装屏时也一致；停车后日志保留，方便抄屏幕。 */
     if (enable && !s_enabled) {
         ring = (ring_state_t){0};
+        fork_reset(&junction);
         ring_log_reset(s_ms);     /* 同时记下起跑时刻：日志里 TS 就是相对它 */
     }
     s_enabled = enable ? 1 : 0;
@@ -228,7 +239,7 @@ void app_tick(void)
         ring_phase_t before = ring.phase;
         /* DBG_RUN is the operator-selected autonomous mode. The legacy
          * visual navigation mode can remain STOP after reacquiring a line. */
-        ring_tick(&ring, s_ms, run, in.updated, &frame);
+        elements_tick(&ring, &junction, s_ms, run, in.updated, &frame);
         /* 只在相位真正跳变时响：进环 = 进入 TURN_IN，出环 = 进入 EXIT。
          * 用"前后对比"而不是"当前相位等于"，否则整个入环期间每 5ms 都要重触发。 */
         if (ring.phase != before) {
@@ -304,6 +315,7 @@ void app_tick(void)
         return;
     }
     ring_apply(&in, &ring, &frame);
+    fork_apply(&in, &junction, &frame.fork);
     if (recovering_line && (in.ring_cap <= 0.0f || in.ring_cap > TRACK_RECOVERY_CAP))
         in.ring_cap = TRACK_RECOVERY_CAP;
     s_out = control_update(&s_ctrl, &g_control_params, &in, CONTROL_PERIOD_MS / 1000.0f);

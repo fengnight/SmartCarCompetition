@@ -62,6 +62,18 @@ void dbg_ring_dump(void)
     char gs[9];
 
     printf("@RING BEGIN ev=%d\r\n", ring_log_total);
+    fork_state_t y = app_fork_snapshot();
+    printf("@RING FORK pass=%u side=%d enter=%u merge=%u solo=%u block=%u fail=%u select_ms=%u branch_ms=%u\r\n",
+           (unsigned)y.passes, y.side, y.confirm_count, y.merges, y.unpaired,
+           (unsigned)y.blocks, (unsigned)y.faults, (unsigned)y.select_ms,
+           (unsigned)y.branch_ms);
+
+    for (uint32_t k = y.passes > 2 ? y.passes-2 : 0; k < y.passes; ++k) {
+        unsigned j = k % 2;
+        printf("@RING FORK_EV n=%u side=%d select_ms=%u branch_ms=%u block=%u\r\n",
+               (unsigned)(k+1), y.recent[j].side, (unsigned)y.recent[j].select_ms,
+               (unsigned)y.recent[j].branch_ms, (unsigned)y.recent[j].blocks);
+    }
 
     /* 1) 入口近似命中（屏幕 NM 行）：total = 只差 1~2 道门的帧数，
      *    b0~b7 = 各道门当“凶手”的次数（直道上没有弧，不计）。 */

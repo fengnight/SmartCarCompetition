@@ -91,7 +91,7 @@ RING_FIELDS = ["ring_state", "ring_side", "ring_mode", "ring_evid", "ring_ms", "
 
 CSV_COLS = ["t_ms", "fps", "err", "err1", "err2", "lane", "lost", "valid",
             "steer", "speed", "duty_l", "duty_r", "vis_us", "mode",
-            "err_f", "wheel_l", "wheel_r", "age_ms", "cam_ok", "circle"] + RING_FIELDS + ["ring_reason", "ring_hits"]
+            "err_f", "wheel_l", "wheel_r", "age_ms", "cam_ok", "circle"] + RING_FIELDS + ["ring_reason", "ring_hits", "fork_phase", "fork_side", "fork_count"]
 
 
 # ----------------------------------------------------------------------
@@ -200,6 +200,12 @@ def parse_telem(body):
     if len(body) < TELEM_LEN:
         return None
     result = dict(zip(TELEM_FIELDS, struct.unpack(TELEM_FMT, body[:TELEM_LEN])))
+    if result["rsv"] & 128:
+        y = result["rsv"]
+        phase = y & 7
+        result.update(fork_phase=phase-2 if phase >= 6 else phase,
+                      fork_side=0 if phase >= 6 else -1 if y & 8 else 1,
+                      fork_count=(y >> 4) & 7)
     if len(body) >= 68:
         result.update(zip(RING_FIELDS, struct.unpack_from("<BbbbII", body, 56)))
     if len(body) >= 70:
@@ -920,7 +926,8 @@ function show(k){
   var f = F[i];
   document.getElementById('v').src = f.file;
   var ring = '';
-  if (f.ring_state > 0) ring = '相位 ' + f.ring_state + ' / ' + (f.ring_side < 0 ? '左' : f.ring_side > 0 ? '右' : '?');
+  if (f.fork_phase > 0) ring = 'Y ' + f.fork_phase + (f.fork_side < 0 ? ' 左' : f.fork_side > 0 ? ' 右' : ' 汇流保护') + ' / 已过 ' + f.fork_count;
+  else if (f.ring_state > 0) ring = '相位 ' + f.ring_state + ' / ' + (f.ring_side < 0 ? '左' : f.ring_side > 0 ? '右' : '?');
   else if (f.ring_evid) ring = (f.ring_evid < 0 ? '检测到左环岛' : '检测到右环岛');
   else ring = '无候选';
   document.getElementById('info').innerHTML =
@@ -1047,7 +1054,7 @@ class Recorder:
         row = {"file": name}
         for k in ("t_ms", "err", "err_f", "steer", "speed", "lane",
                   "lost", "valid", "duty_l", "duty_r", "fps",
-                  "ring_state", "ring_side", "ring_evid"):
+                  "ring_state", "ring_side", "ring_evid", "fork_phase", "fork_side", "fork_count"):
             row[k] = (t or {}).get(k, "")
         self.rows.append(row)
         self.n += 1
@@ -2522,11 +2529,19 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
                 text, color, vis = ring_badge(0, 0, ui["ring_evid_side"], held)
             else:
                 text, color, vis = "", MUTED, False
+            yp = t.get("fork_phase", 0)
+            if 1 <= yp <= 5:
+                text = "Y口 %s %s" % (("确认", "选路", "支路", "汇流", "保护")[yp-1],
+                                     {-1: "左", 1: "右", 0: "单独保护"}[t["fork_side"]])
+                color, vis = ACC, True
             ui["ring_badge"] = (text, color, vis)
             if st.gray is not None:
                 draw_ring_overlay(text, color, vis)
 
-            if phase:
+            if 1 <= yp <= 5:
+                set_text(chips["环岛"], text)
+                chips["环岛"].config(fg=ACC)
+            elif phase:
                 side_txt = {-1: "左", 0: "无", 1: "右"}.get(t["ring_side"], "?")
                 set_text(chips["环岛"], "%s/%s %dms"
                          % (RING_PHASES[phase], side_txt, t["ring_ms"]))
@@ -2560,6 +2575,8 @@ def run_gui(port_hint, baud, csv_path, imgdir, auto, gui_test=False, demo=False,
             chips["环岛"].config(fg=MUTED)
 
 
+        if 1 <= t.get("fork_phase", 0) <= 5 and "ring_state" in t:
+            set_text(ring_detail, "%s    已通过 %d 次" % (text, t["fork_count"]))
         # 工具按钮上直接写出车端当前状态，不用去猜
         fresh_img = (now - ui["last_img_t"]) < 2.5 and st.images > 0
         set_text(img_btn, ("图像 开  v" if fresh_img else "图像 关  v"))
@@ -3330,6 +3347,9 @@ def selftest():
     got = parse_telem(body)
     assert got["duty_l"] == 7100 and got["err"] == 12.5, got
     assert TELEM_LEN == 56, TELEM_LEN
+    fork = parse_telem(body[:55] + bytes([0x9a]))
+    assert fork["fork_phase"] == 2 and fork["fork_count"] == 1 and fork["fork_side"] == -1
+    assert "fork_phase" not in got
     ext = parse_telem(body + struct.pack("<BbbbII", 3,-1,-1,0,123,4))
     assert ext["ring_side"] == -1 and ext["ring_ms"] == 123 and ext["ring_fault"] == 4
     diagnostic = parse_telem(body + struct.pack("<BbbbII", 3, -1, -1, 0, 123, 4) + bytes((7, 2)))

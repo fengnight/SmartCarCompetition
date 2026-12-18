@@ -36,6 +36,7 @@ static double now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC; }
 #include "camera.h"
 #include "control.h"
 static ring_state_t replay_ring;
+static fork_state_t replay_fork;
 #include "car_model.h"
 #include "track.h"
 #include "vision_port.h"
@@ -186,7 +187,7 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
     FILE *csv = NULL;
     if (csv_path && csv_path[0]) {
         csv = fopen(csv_path, "w");
-        if (csv) fprintf(csv, "frame,cam_err,cam_err1,cam_err2,tracked,lost,lane,lane_name,steer,speed,time_ms,ring_error,ring_phase\n");
+        if (csv) fprintf(csv, "frame,cam_err,cam_err1,cam_err2,tracked,lost,lane,lane_name,steer,speed,time_ms,ring_error,ring_phase,fork_phase,fork_side,fork_count\n");
     }
 
     control_state_t cst;
@@ -222,8 +223,9 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
         in.lost = m7_0_data.lost_lane_flag != 0;
         if (in.lost) ring_frame.tracked = 0;
         if (!ring_frame.tracked) in.valid = 0;
-        ring_tick(&replay_ring, (uint32_t)i * 20u, 1, 1, &ring_frame);
+        elements_tick(&replay_ring, &replay_fork, (uint32_t)i * 20u, 1, 1, &ring_frame);
         ring_apply(&in, &replay_ring, &ring_frame);
+        fork_apply(&in, &replay_fork, &ring_frame.fork);
         in.updated = 1;
         control_output_t out = control_update(&cst, &cp, &in, 0.02f);
 
@@ -233,10 +235,11 @@ static void run_frames(const char *frame_dir, int frames, int use_lut, const cha
                lane_name(lane), out.steer, out.speed, ms);
 
         if (csv) {
-            fprintf(csv, "%d,%.2f,%.2f,%.2f,%d,%d,%d,%s,%.4f,%.4f,%.3f,%.4f,%d\n",
+            fprintf(csv, "%d,%.2f,%.2f,%.2f,%d,%d,%d,%s,%.4f,%.4f,%.3f,%.4f,%d,%d,%d,%u\n",
                     i, m7_0_data.cam_err, m7_0_data.cam_err1, m7_0_data.cam_err2,
                     tracked_point, m7_0_data.lost_lane_flag, lane, lane_name(lane),
-                    out.steer, out.speed, ms, replay_ring.error, (int)replay_ring.phase);
+                    out.steer, out.speed, ms, replay_ring.error, (int)replay_ring.phase,
+                    replay_fork.phase, replay_fork.side, (unsigned)replay_fork.passes);
         }
 
         sum_abs += fabs(m7_0_data.cam_err);

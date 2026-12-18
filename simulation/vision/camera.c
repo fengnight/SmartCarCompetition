@@ -205,6 +205,9 @@ static inline uint8_t AT_Y(int x, int y)
 * @brief 处理水平方向数据
 *
 */
+#define FORK_CAMERA
+#include "../../firmware/E04_pwm_demo/code/fork_vision.h"
+
 static inline void get_horizontal_data(uint8_t row, int* lx, int* rx, int last_l, int last_r, int last_center, const int half_width)
 {
     if (last_l == -1 && last_r == -1) return;
@@ -1487,6 +1490,12 @@ void image_process()
     // 【输出更新】检查跟踪状态，随后置 cam_err_updated 通知读取方。
     //丢线处理
     (void)check_lost_lane(tracked_point);
+    if (fork_params.enabled && !mode) {
+        ring_frame.fork = fork_scan(last_start_x);
+        if (!tracked_point || m7_0_data.lost_lane_flag) {
+            ring_frame.fork.entry = ring_frame.fork.merge = ring_frame.fork.clear = 0;
+        }
+    }
     ring_frame.tracked = tracked_point;
     ring_frame.center_end_row = center_end_row;
     /* v7：日志回看用。cam_err 用来判断"第一个顶点时车被甩出去多远"，
@@ -1559,6 +1568,11 @@ void image_process()
             s_pass_side = 0;
         }
 
+        /* Keep raw one-frame candidates for diagnostics, never latch a blocked one. */
+        if (fork_guard || ring_frame.fork.entry) {
+            ring_frame.fork.suppressed = s_pass > 0;
+            s_hold = s_pass = s_pass_side = 0;
+        }
         if (s_hold > 0) {
             ring_frame.evidence = s_side;
             --s_hold;

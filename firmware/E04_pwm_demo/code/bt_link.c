@@ -210,12 +210,16 @@ static uint16 bt_build_telem(uint8 *b)
     o = put_u8(b, o, (uint8)app_get_cam_ok());  /* 52 cam_ok      */
     o = put_u8(b, o, (uint8)m7_0_data.circle_status); /* 53 circle */
     o = put_u8(b, o, (uint8)((age > 2550u) ? 255u : (age / 10u))); /* 54 age/10ms */
-    o = put_u8(b, o, 0); /* reserved byte 55 */
+    fork_state_t y = app_fork_snapshot();
+    /* byte 55: marker, completed passes (saturate 7), left, phase */
+    o = put_u8(b, o, (uint8)(128 | ((y.passes > 7 ? 7 : y.passes) << 4) |
+                             (y.side < 0 ? 8 : 0) | (y.exit_only && y.phase == F_MERGE ? 6 :
+                             y.exit_only && y.phase == F_COOLDOWN ? 7 : y.phase)));
     ring_state_t rs = app_ring_snapshot();
     o = put_u8(b, o, (uint8)rs.phase);
     o = put_u8(b, o, (uint8)rs.side);
     o = put_u8(b, o, (uint8)(rs.phase == R_TURN_IN || rs.phase == R_LOOP ? rs.side : 0));
-    o = put_u8(b, o, (uint8)ring_frame.evidence);
+    o = put_u8(b, o, (uint8)(fork_guard ? 0 : ring_frame.evidence));
     o = put_u32(b, o, rs.phase == R_IDLE ? 0 : app_get_ms() - rs.since);
     o = put_u32(b, o, rs.faults);
     o = put_u8(b, o, (uint8)rs.reason);

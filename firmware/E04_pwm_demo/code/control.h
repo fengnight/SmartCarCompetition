@@ -89,6 +89,9 @@ typedef struct {
 } control_output_t;
 
 extern control_params_t g_control_params;
+void elements_tick(ring_state_t *r, fork_state_t *y, uint32_t now, int run,
+                   int fresh, const ring_frame_t *f);
+void fork_apply(control_input_t *in, const fork_state_t *s, const fork_frame_t *f);
 void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *f);
 
 void control_init(control_state_t *st);
