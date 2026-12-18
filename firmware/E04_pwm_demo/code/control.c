@@ -227,10 +227,15 @@ void ring_apply(control_input_t *in, const ring_state_t *s, const ring_frame_t *
 
         if (in->valid && f->tracked && x >= 0 && !f->straight) {
             in->cam_err = (float)(x - 94 - s->side * ring_params.offset_px);
+        } else if (ring_params.loop_mode) {
+            /* v11 环内纯视觉：线断了**不给固定开环角**，而是把这一帧标成
+             * "看不见"，让 control_update 走它的丢线保持（保持上一次转角，
+             * 按 lost_hold 慢慢衰减）。这样环内是"连续 + 有反馈"的转弯，
+             * 而不是每断一次线就换成同一个固定角度（六边形顶点靠它过不去）。 */
+            in->valid = 0;
         } else {
-            /* 看不到内边线时给一个兜底环内转角：
-             * 六边形顶点压线时线一定会断，0.45 太小掰不过 60°，
-             * 所以系数提到 0.9（见 ring_ctrl.h 的 RING_LOOP_FALLBACK_K）。 */
+            /* 老办法：看不见内边线就给一脚固定开环角
+             * （六边形顶点压线时线一定会断，0.45 太小掰不过 60°，所以有 0.9） */
             in->circle_bias = s->side * ring_params.steer * ring_params.loop_k;
         }
     }

@@ -64,6 +64,14 @@ typedef struct {
     int   exit_n;
     int   exit_min_ms;
     int   exit_row;
+
+    /* ---- v11：环内方向盘怎么来 ----
+     * 1 = 纯视觉（推荐）：看得见内边线 → 用内边线误差走 PD；
+     *     看不见 → 把这一帧标成"看不见"，让 control 保持上一次转角并
+     *     按 lost_hold 衰减（连续、有反馈）。
+     * 0 = 老办法：看不见就打一脚固定开环角 side×rsteer×rloopk。
+     *     固定角对付不了六边形顶点那种"变半径"，实车一直卡在这里。 */
+    int   loop_mode;
 } ring_params_t;
 typedef struct {
     int evidence, tracked, left, right, straight;

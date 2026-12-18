@@ -325,6 +325,42 @@ int main(void)
         ring_params.notring_pct = save_np;
     }
 
+    /* v11：环内"纯视觉"模式 —— 线断了不再给固定开环角，而是把这一帧标成
+     * "看不见"，让 control_update 保持上一次转角（按 lost_hold 衰减）。 */
+    {
+        ring_state_t sa={0};
+        control_input_t ia={0};
+        ring_frame_t fa={.evidence=-1,.tracked=2,.left=70,.right=118,
+                         .near_left=70,.near_right=118};
+        sa.phase = R_LOOP;
+        sa.side  = -1;
+        ring_params.loop_mode = 1;
+
+        /* ① 看得见内边线：只用视觉误差，不给开环角 */
+        ia.valid = 1;
+        ring_apply(&ia,&sa,&fa);
+        assert(!ia.circle_bias);
+        assert(ia.cam_err == -18.0f);          /* 70 - 94 - (-1)*6 */
+        assert(ia.valid);
+
+        /* ② 看不见内边线：标成"看不见"，control 去保持上一次转角 */
+        fa.near_left = fa.near_right = -1;
+        fa.left = fa.right = -1;
+        ia.valid = 1;
+        ia.circle_bias = 0.0f;
+        ring_apply(&ia,&sa,&fa);
+        assert(!ia.circle_bias);
+        assert(!ia.valid);
+
+        /* ③ 现场回退：rloopm=0 还是老的开环兜底角 */
+        ring_params.loop_mode = 0;
+        ia.valid = 1;
+        ia.circle_bias = 0.0f;
+        ring_apply(&ia,&sa,&fa);
+        assert(ia.circle_bias != 0.0f);
+        ring_params.loop_mode = 1;
+    }
+
     /* v9：入口"近似命中"统计（给"某个环岛连候选都没有"用） */
     {
         ring_log_reset(0);

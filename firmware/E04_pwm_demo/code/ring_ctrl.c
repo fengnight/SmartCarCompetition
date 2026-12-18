@@ -16,6 +16,8 @@ ring_params_t ring_params = {
     .notring_pct = 75, .notring_ms = 600,
     /* v10：出环改成视觉判据（内边线远端消失 + 主线重新顶到远端） */
     .exit_vision = 1, .exit_n = 4, .exit_min_ms = 500, .exit_row = 45,
+    /* v11：环内纯视觉（线断了靠"保持上一次转角"，不再给固定开环角） */
+    .loop_mode = 1,
 };
 ring_frame_t ring_frame;
 volatile int ring_mode;
